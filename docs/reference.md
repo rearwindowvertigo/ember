@@ -5794,11 +5794,13 @@ apps in that subset contribute no routes. **One result per model** starts
 off. Each choice saves as it changes.
 
 The chart plots benchmark USD per Index task horizontally and Intelligence
-Index score vertically. The cost axis is linear through $0.25 and
-logarithmic above it, with ticks at whole-dollar amounts. The chart
-connects the Pareto frontier and shades the range at or above the cutoff.
-Numbers on recommended points match the table, which includes the
-measured pair, score, gap, cost and app routes.
+Index score vertically, with evenly spaced whole-point ticks. The cost
+axis is linear through $0.25 and logarithmic above it, with whole-dollar
+ticks. The chart connects the Pareto frontier and shades the range at or
+above the cutoff. Numbers on recommended points match the table, which
+includes the measured pair, score, gap and cost. Each recommendation's
+app and provider routes are collapsed initially and can be expanded
+independently.
 The **Highest score** reference below the chart names the best-scoring pair
 in the selected apps and shows its score and cost, even when it is outside
 the recommendations. When pairs tie for best, the cheapest is the
