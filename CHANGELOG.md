@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.39.0](https://github.com/rearwindowvertigo/ember/compare/v0.38.0...v0.39.0) (2026-11-29)
+
+
+### Added
+
+* **app:** collapse benchmark recommendation routes ([5f5323c](https://github.com/rearwindowvertigo/ember/commit/5f5323cfd4d2a4cdc0cb9f21346468a265a9ebf9))
+
+
+### Fixed
+
+* **app:** retain Benchmarks route focus across background redraws ([b22ac55](https://github.com/rearwindowvertigo/ember/commit/b22ac556ef5efe73c57a6ef86446ca1c2ecefb18))
+* **app:** use whole-number benchmark score ticks ([edc37f5](https://github.com/rearwindowvertigo/ember/commit/edc37f5cf36477bd3068f45033cb67215e4a8d0f))
+* **test:** suppress Apport for the intentional crash child ([6816bbf](https://github.com/rearwindowvertigo/ember/commit/6816bbfd2a3f82ac6e93b3be25a64b794cbe5757))
+
 ## [0.38.0](https://github.com/rearwindowvertigo/ember/compare/v0.37.0...v0.38.0) (2026-11-29)
 
 
