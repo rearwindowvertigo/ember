@@ -175,6 +175,8 @@ def test_saved_lead_settings_use_the_same_report_in_a_new_screen(
     assert screen.rank_status.text() == "Best comparable score 64.8 · Cutoff 59.8"
     assert "1. GPT-6.2 Sol" in _texts(screen)
     assert "3. GPT-6.3" in _texts(screen)
+    reference = "Highest score: GPT-6.3 · high — 64.8 points · $0.8 per Index task"
+    assert reference in _texts(screen)
     assert "low · 2026-06-01" in _texts(screen)
     assert "Codex · gpt-6.2-sol @ low" in _texts(screen)
     assert "OpenCode · openrouter/openai/gpt-6.2-sol @ low" in _texts(screen)
@@ -189,6 +191,10 @@ def test_saved_lead_settings_use_the_same_report_in_a_new_screen(
         screen.lead_apps["codex"].click()
     _wait_for_report(screen, qtbot)
     assert screen.rank_status.text() == "Best comparable score 59.8 · Cutoff 54.8"
+    reference = "Highest score: GPT-6.2 Sol · low — 59.8 points · $0.01 per Index task"
+    assert reference in _texts(screen)
+    assert "100.0% of reference score" in _texts(screen)
+    assert "100.0% of reference cost" in _texts(screen)
     assert screen.lead_apps["opencode"].isChecked()
     assert not screen.lead_apps["all"].isChecked()
 
@@ -210,6 +216,47 @@ def test_saved_lead_settings_use_the_same_report_in_a_new_screen(
     assert not new_screen.lead_apps["all"].isChecked()
     assert new_screen.chart.report == screen.chart.report
     assert comparable == []
+
+
+def test_reference_uses_the_cheapest_top_score_from_all_comparable_pairs(
+    env: dict[str, str],
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    no_refresh: list[object],
+) -> None:
+    _connections(env, "codex")
+    _catalogue(
+        env,
+        "codex",
+        models.Model("gpt-6.2-sol", "Sol", ("high", "xhigh", "max")),
+        models.Model("gpt-6.3", "GPT-6.3", ("high", "max")),
+    )
+    choices.set_settings({choices.BENCHMARK_SCORE_MARGIN: "10"}, env=env)
+    _index(
+        env,
+        monkeypatch,
+        _row("GPT-6.2 Sol", "high", 54.8, 0.5636),
+        _row("GPT-6.2 Sol", "xhigh", 55.6, 0.648),
+        _row("GPT-6.2 Sol", "max", 57.3, 1.0144),
+        {**_row("GPT-6.3", "max", 64.8, 26.5386), "configuration": "Standard"},
+        _row("GPT-6.3", "high", 64.8, 30),
+    )
+    screen = _screen(env, qtbot)
+    assert screen.chart.report is not None
+    assert [point["model"] for point in screen.chart.report["recommendations"]] == [
+        "GPT-6.2 Sol"
+    ] * 3
+    assert {
+        "Highest score: GPT-6.3 · max · Standard — 64.8 points · "
+        "$26.5386 per Index task",
+        "84.6% of reference score",
+        "85.8% of reference score",
+        "88.4% of reference score",
+        "2.1% of reference cost",
+        "2.4% of reference cost",
+        "3.8% of reference cost",
+    } <= set(_texts(screen))
+    assert no_refresh == []
 
 
 def test_cache_creation_dynamic_all_and_unavailable_explicit_choices(
@@ -576,6 +623,8 @@ def test_chart_and_table_render_at_minimum_width_with_zero_and_ties(
         assert "2. GPT-6 Alpha" in _texts(screen)
         assert "3. GPT-6 Beta" in _texts(screen)
         assert screen.rank_status.text() == "Best comparable score 0 · Cutoff 0"
+        assert "$0 difference" in _texts(screen)
+        assert not any("of reference score" in text for text in _texts(screen))
     finally:
         theme.apply(qapp, previous_mode)
     assert no_refresh == []

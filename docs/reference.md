@@ -5799,7 +5799,13 @@ logarithmic above it, with ticks at whole-dollar amounts. The chart
 connects the Pareto frontier and shades the range at or above the cutoff.
 Numbers on recommended points match the table, which includes the
 measured pair, score, gap, cost and app routes.
-The best score stays visible even when its pair is outside the recommendations.
+The **Highest score** reference below the chart names the best-scoring pair
+in the selected apps and shows its score and cost, even when it is outside
+the recommendations. When pairs tie for best, the cheapest is the
+reference. Each recommendation shows its score and cost as percentages
+of that pair. Gap to best stays in Index points. A zero-cost reference
+shows a dollar difference, and a reference score of zero or less has no
+score percentage.
 
 The page also shows the benchmark sources, the last successful check, and
 whether a refresh is due or saved data was retained. Refresh explicitly

@@ -3,6 +3,7 @@
 import math
 from collections.abc import Iterator
 from contextlib import suppress
+from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import QFileSystemWatcher, QPointF, QRectF, Qt
@@ -278,35 +279,74 @@ class RecommendationChart(QWidget):
             painter.end()
 
 
-def _fill_table(layout: QGridLayout, points: list[RecommendationPoint]) -> None:
+def _percentage(value: float, reference: float) -> str:
+    return f"{Decimal(str(value)) / Decimal(str(reference)):.1%}"
+
+
+def _fill_table(layout: QGridLayout, report: RecommendationReport) -> None:
     clear_layout(layout)
+    reference = min(
+        report["points"],
+        key=lambda point: (-point["score"], point["task_usd"]),
+        default=None,
+    )
+    if reference is None:
+        return
+    reference_score, reference_cost = reference["score"], reference["task_usd"]
+    reference_parts = (
+        reference["model"],
+        reference["effort"],
+        reference["configuration"],
+    )
+    setup = " · ".join(part for part in reference_parts if part)
+    highest = _plain_label(
+        f"Highest score: {setup} — {_number(reference_score)} points · "
+        f"${_number(reference_cost)} per Index task"
+    )
+    highest.setFont(theme.font("label"))
+    layout.addWidget(highest, 0, 0, 1, 4)
+
     for column, title in enumerate(
         ("Release / effort", "Score", "Gap to best", "USD / Index task")
     ):
         heading = _plain_label(title, "secondary")
         if column:
             heading.setAlignment(Qt.AlignmentFlag.AlignRight)
-        layout.addWidget(heading, 0, column)
+        layout.addWidget(heading, 1, column)
 
-    row = 1
-    for index, point in enumerate(points, 1):
+    row = 2
+    for index, point in enumerate(report["recommendations"], 1):
         release = _plain_label(f"{index}. {point['model']}")
         release.setFont(theme.font("label"))
         measured = [point["effort"], point["configuration"], point["release_date"]]
-        layout.addWidget(release, row, 0)
+        layout.addWidget(release, row, 0, Qt.AlignmentFlag.AlignTop)
         layout.addWidget(
             _plain_label(" · ".join(part for part in measured if part), "secondary"),
             row + 1,
             0,
-            1,
-            4,
         )
         for column, metric in enumerate(("score", "gap", "task_usd"), 1):
             value = _plain_label(_number(point[metric]))
-            value.setAlignment(
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-            )
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
             layout.addWidget(value, row, column)
+        score = (
+            f"{_percentage(point['score'], reference_score)} of reference score"
+            if reference_score > 0
+            else ""
+        )
+        cost = (
+            f"{_percentage(point['task_usd'], reference_cost)} of reference cost"
+            if reference_cost > 0
+            else f"${_number(point['task_usd'])} difference"
+        )
+        for column, comparison in ((1, score), (3, cost)):
+            if comparison:
+                detail = _plain_label(comparison, "secondary")
+                detail.setFont(theme.font("caption"))
+                detail.setAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop
+                )
+                layout.addWidget(detail, row + 1, column)
         row += 2
         for route in point["routes"]:
             alias = " (family selector)" if route["is_alias"] else ""
@@ -727,7 +767,7 @@ class BenchmarksScreen(QWidget):
             self._connected = rank["connected_apps"]
             if self.chart.report != rank:
                 self.chart.set_report(rank)
-                _fill_table(self.recommendation_table, rank["recommendations"])
+                _fill_table(self.recommendation_table, rank)
             self._draw_index()
         if workers is None:
             self.benchmark_summary.setText("Could not read saved worker evidence.")
