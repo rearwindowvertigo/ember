@@ -6,8 +6,16 @@ from contextlib import suppress
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
-from PySide6.QtCore import QFileSystemWatcher, QPointF, QRectF, Qt
-from PySide6.QtGui import QPainter, QPaintEvent, QPen
+from PySide6.QtCore import (
+    QFileSystemWatcher,
+    QPointF,
+    QRectF,
+    QSize,
+    QSizeF,
+    Qt,
+    QTimer,
+)
+from PySide6.QtGui import QPainter, QPaintEvent, QPen, QTextOption, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -16,9 +24,12 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QScrollArea,
+    QSizePolicy,
     QSpacerItem,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -102,6 +113,27 @@ def _whole_dollar_ticks(maximum: float) -> Iterator[int]:
         decade *= 10
 
 
+def _score_ticks(
+    minimum: float, maximum: float, plot_height: float, line_height: int
+) -> range:
+    """Choose the finest round integer ticks that fit the plot height."""
+    # A range that crosses zero needs at least two intervals.
+    interval_limit = max(
+        2 if minimum < 0 < maximum else 1,
+        int(plot_height / (1.5 * line_height)),
+    )
+    lower, upper = math.floor(minimum), math.ceil(maximum)
+    decade = 1
+    while True:
+        for factor in (1, 2, 5):
+            step = factor * decade
+            first = lower // step
+            last = max(first + 1, (upper + step - 1) // step)
+            if last - first <= interval_limit:
+                return range(first * step, last * step + 1, step)
+        decade *= 10
+
+
 def _badge_position(point: QPointF, plot: QRectF, occupied: list[QPointF]) -> QPointF:
     bounds = plot.adjusted(10, 10, -10, -10)
     for dx, dy in (
@@ -113,6 +145,7 @@ def _badge_position(point: QPointF, plot: QRectF, occupied: list[QPointF]) -> QP
         (0, 32),
         (32, 32),
         (-32, 32),
+        (0, -44),
     ):
         candidate = QPointF(
             max(bounds.left(), min(bounds.right(), point.x() + dx)),
@@ -158,8 +191,7 @@ class RecommendationChart(QWidget):
         cost_max = max(point["task_usd"] for point in report["points"]) or 1.0
         scaled_max = _scale_cost(cost_max)
         low = min(cutoff, min(point["score"] for point in report["points"]))
-        padding = (best - low) * 0.08 or max(abs(best) * 0.05, 1.0)
-        score_min, score_max = low - padding, best + padding
+        high = max(cutoff, best)
 
         painter = QPainter(self)
         try:
@@ -167,20 +199,22 @@ class RecommendationChart(QWidget):
             painter.setFont(theme.font("caption"))
             metrics = painter.fontMetrics()
             height = metrics.height()
-            ticks = range(5)
-            scores = [
-                f"{score_min + (score_max - score_min) * (tick / 4):.4g}"
-                for tick in ticks
-            ]
-            costs = [(cost, f"${cost:,}") for cost in _whole_dollar_ticks(cost_max)]
             gutter = theme.SPACE[1]
-            left = max(metrics.horizontalAdvance(tick) for tick in scores) + gutter
+            plot = QRectF(self.rect()).adjusted(
+                0, height + gutter, 0, -2 * height - gutter
+            )
+            if plot.height() <= 20:
+                return
+
+            ticks = _score_ticks(low, high, plot.height(), metrics.lineSpacing())
+            score_min, score_max = ticks[0], ticks[-1]
+            scores = [(tick, str(tick)) for tick in ticks]
+            costs = [(cost, f"${cost:,}") for cost in _whole_dollar_ticks(cost_max)]
+            left = max(metrics.horizontalAdvance(text) for _, text in scores) + gutter
             tick_half_width = metrics.horizontalAdvance(costs[-1][1]) / 2
             right = max(gutter, min(tick_half_width, self.width() / 8))
-            plot = QRectF(self.rect()).adjusted(
-                left, height + gutter, -right, -2 * height - gutter
-            )
-            if plot.width() <= 20 or plot.height() <= 20:
+            plot.adjust(left, 0, -right, 0)
+            if plot.width() <= 20:
                 return
 
             def x(cost: float) -> float:
@@ -202,8 +236,8 @@ class RecommendationChart(QWidget):
             )
             grid = theme.color("border")
             ink = theme.color("text-secondary")
-            for tick in ticks:
-                level = plot.bottom() - plot.height() * (tick / 4)
+            for score, text in scores:
+                level = y(score)
                 painter.setPen(grid)
                 painter.drawLine(
                     QPointF(plot.left(), level), QPointF(plot.right(), level)
@@ -211,10 +245,10 @@ class RecommendationChart(QWidget):
                 painter.setPen(ink)
                 painter.drawText(
                     QPointF(
-                        left - gutter - metrics.horizontalAdvance(scores[tick]),
+                        left - gutter - metrics.horizontalAdvance(text),
                         level + metrics.ascent() / 2,
                     ),
-                    scores[tick],
+                    text,
                 )
 
             next_label_left = 0.0
@@ -283,15 +317,95 @@ def _percentage(value: float, reference: float) -> str:
     return f"{Decimal(str(value)) / Decimal(str(reference)):.1%}"
 
 
-def _fill_table(layout: QGridLayout, report: RecommendationReport) -> None:
+type _PairKey = tuple[benchmarks.ModelIdentity, str | None, str, str | None]
+
+
+def _pair_key(point: RecommendationPoint) -> _PairKey:
+    return (
+        benchmarks.model_identity(point["model"], point["creator"]),
+        point["release_date"],
+        point["effort"],
+        point["configuration"],
+    )
+
+
+class _RouteDetails(QTextEdit):
+    """Selectable route text and the button that discloses it."""
+
+    def __init__(self, point: RecommendationPoint) -> None:
+        super().__init__()
+        self.setReadOnly(True)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setFrameShape(QTextEdit.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.document().setDocumentMargin(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(self.fontMetrics().height())
+        self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
+
+        lines = []
+        for route in point["routes"]:
+            alias = " (family selector)" if route["is_alias"] else ""
+            app = engine_name(route["app"])
+            lines.append(f"{app} · {route['model_id']} @ {route['effort']}{alias}")
+        self.setPlainText("\n".join(lines))
+
+        measured = (
+            point["model"],
+            point["effort"],
+            point["configuration"],
+            point["release_date"],
+            point["creator"],
+        )
+        pair = " · ".join(part for part in measured if part)
+        self.button = widgets.button("", size="sm")
+        self.button.setCheckable(True)
+        self.button.setFixedSize(theme.CONTROL_SM, theme.CONTROL_SM)
+        self.button.setIconSize(QSize(16, 16))
+        self.button.setAccessibleName(f"Routes for {pair}")
+        self.button.setToolTip("App routes")
+        self.button.toggled.connect(self._set_expanded)
+        self.hide()
+        self._apply_theme()
+        theme.signals.changed.connect(self._apply_theme)
+
+    def _fit_height(self, size: QSizeF) -> None:
+        self.setFixedHeight(math.ceil(size.height()))
+
+    def _set_expanded(self, expanded: bool) -> None:
+        self.setVisible(expanded)
+        self._draw_button()
+
+    def _draw_button(self) -> None:
+        expanded = self.button.isChecked()
+        name = "chevron-down" if expanded else "chevron-right"
+        self.button.setIcon(icons.icon(name, theme.color("text-secondary"), 16))
+        self.button.setAccessibleDescription("Expanded" if expanded else "Collapsed")
+
+    def _apply_theme(self) -> None:
+        self._draw_button()
+        color = theme.color("text-secondary").name()
+        self.setStyleSheet(f"QTextEdit {{ background: transparent; color: {color}; }}")
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: D102, N802
+        event.ignore()
+
+
+def _fill_table(
+    layout: QGridLayout, report: RecommendationReport, expanded: set[_PairKey]
+) -> dict[_PairKey, _RouteDetails]:
     clear_layout(layout)
+    route_rows: dict[_PairKey, _RouteDetails] = {}
     reference = min(
         report["points"],
         key=lambda point: (-point["score"], point["task_usd"]),
         default=None,
     )
     if reference is None:
-        return
+        return route_rows
     reference_score, reference_cost = reference["score"], reference["task_usd"]
     reference_parts = (
         reference["model"],
@@ -304,28 +418,33 @@ def _fill_table(layout: QGridLayout, report: RecommendationReport) -> None:
         f"${_number(reference_cost)} per Index task"
     )
     highest.setFont(theme.font("label"))
-    layout.addWidget(highest, 0, 0, 1, 4)
+    layout.addWidget(highest, 0, 0, 1, 5)
 
     for column, title in enumerate(
-        ("Release / effort", "Score", "Gap to best", "USD / Index task")
+        ("Release / effort", "Score", "Gap to best", "USD / Index task"), 1
     ):
         heading = _plain_label(title, "secondary")
-        if column:
+        if column > 1:
             heading.setAlignment(Qt.AlignmentFlag.AlignRight)
         layout.addWidget(heading, 1, column)
 
     row = 2
     for index, point in enumerate(report["recommendations"], 1):
+        pair = _pair_key(point)
+        routes = _RouteDetails(point)
+        route_rows[pair] = routes
+        layout.addWidget(routes.button, row, 0, 2, 1, Qt.AlignmentFlag.AlignTop)
+
         release = _plain_label(f"{index}. {point['model']}")
         release.setFont(theme.font("label"))
         measured = [point["effort"], point["configuration"], point["release_date"]]
-        layout.addWidget(release, row, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(release, row, 1, Qt.AlignmentFlag.AlignTop)
         layout.addWidget(
             _plain_label(" · ".join(part for part in measured if part), "secondary"),
             row + 1,
-            0,
+            1,
         )
-        for column, metric in enumerate(("score", "gap", "task_usd"), 1):
+        for column, metric in enumerate(("score", "gap", "task_usd"), 2):
             value = _plain_label(_number(point[metric]))
             value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
             layout.addWidget(value, row, column)
@@ -339,7 +458,7 @@ def _fill_table(layout: QGridLayout, report: RecommendationReport) -> None:
             if reference_cost > 0
             else f"${_number(point['task_usd'])} difference"
         )
-        for column, comparison in ((1, score), (3, cost)):
+        for column, comparison in ((2, score), (4, cost)):
             if comparison:
                 detail = _plain_label(comparison, "secondary")
                 detail.setFont(theme.font("caption"))
@@ -347,19 +466,11 @@ def _fill_table(layout: QGridLayout, report: RecommendationReport) -> None:
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop
                 )
                 layout.addWidget(detail, row + 1, column)
-        row += 2
-        for route in point["routes"]:
-            alias = " (family selector)" if route["is_alias"] else ""
-            app = engine_name(route["app"])
-            text = f"{app} · {route['model_id']} @ {route['effort']}{alias}"
-            route_line = _plain_label(text, "secondary")
-            route_line.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse
-            )
-            layout.addWidget(route_line, row, 0, 1, 4)
-            row += 1
-        layout.addItem(QSpacerItem(0, theme.SPACE[1]), row, 0)
-        row += 1
+        layout.addWidget(routes, row + 2, 1, 1, 4)
+        routes.button.setChecked(pair in expanded)
+        layout.addItem(QSpacerItem(0, theme.SPACE[1]), row + 3, 0)
+        row += 4
+    return route_rows
 
 
 def _observation_line(
@@ -422,6 +533,7 @@ class BenchmarksScreen(QWidget):
         self._connected: list[str] = []
         self._rank_current = False
         self._rank_failed = False
+        self._route_rows: dict[_PairKey, _RouteDetails] = {}
         self._worker_report: benchmarks.Report | None = None
         self._reading = False
         self._read_again = False
@@ -456,23 +568,7 @@ class BenchmarksScreen(QWidget):
         layout.addStretch(1)
 
         align_controls(self._lead_rows)
-        order: list[QWidget] = [self.refresh_button]
-        for row in self._lead_rows:
-            order.append(row.info)
-            if row.control is self._app_checklist:
-                order.extend(self.lead_apps.values())
-            else:
-                order.append(row.control)
-        order.extend(
-            (
-                self.open_engines,
-                self.aa_key,
-                self.aa_remove,
-                self.aa_matrix,
-                self.related,
-            )
-        )
-        chain_tab_order(order)
+        self._set_tab_order()
 
         context.settings_changed.connect(self._settings_changed)
         context.engines_changed.connect(self._reload)
@@ -480,6 +576,20 @@ class BenchmarksScreen(QWidget):
         self._draw_rank()
         self._draw_index()
         self._reload()
+
+    def _set_tab_order(self) -> None:
+        order: list[QWidget] = [self.refresh_button]
+        for row in self._lead_rows:
+            order.append(row.info)
+            if row.control is self._app_checklist:
+                order.extend(self.lead_apps.values())
+            else:
+                order.append(row.control)
+        order.append(self.open_engines)
+        for routes in self._route_rows.values():
+            order.extend((routes.button, routes))
+        order.extend((self.aa_key, self.aa_remove, self.aa_matrix, self.related))
+        chain_tab_order(order)
 
     def _lead_card(self) -> QWidget:
         card, layout = titled_card("Lead recommendations")
@@ -558,7 +668,7 @@ class BenchmarksScreen(QWidget):
         self.recommendation_table = QGridLayout()
         self.recommendation_table.setHorizontalSpacing(theme.SPACE[3])
         self.recommendation_table.setVerticalSpacing(theme.SPACE[0])
-        self.recommendation_table.setColumnStretch(0, 1)
+        self.recommendation_table.setColumnStretch(1, 1)
         result.addLayout(self.recommendation_table)
         result.addWidget(
             _plain_label(
@@ -767,7 +877,7 @@ class BenchmarksScreen(QWidget):
             self._connected = rank["connected_apps"]
             if self.chart.report != rank:
                 self.chart.set_report(rank)
-                _fill_table(self.recommendation_table, rank)
+                self._draw_recommendations(rank)
             self._draw_index()
         if workers is None:
             self.benchmark_summary.setText("Could not read saved worker evidence.")
@@ -779,6 +889,39 @@ class BenchmarksScreen(QWidget):
             self._draw_workers(workers)
         self._draw_lead_controls()
         self._draw_rank()
+
+    def _draw_recommendations(self, rank: RecommendationReport) -> None:
+        previous = self._route_rows
+        expanded = {
+            key for key, routes in previous.items() if routes.button.isChecked()
+        }
+        focused = next(
+            (
+                (index, key)
+                for index, (key, routes) in enumerate(previous.items())
+                if routes.button.hasFocus() or routes.hasFocus()
+            ),
+            None,
+        )
+        self._route_rows = _fill_table(self.recommendation_table, rank, expanded)
+        self._set_tab_order()
+        if focused is None:
+            return
+
+        index, key = focused
+        rows = list(self._route_rows.values())
+        target: QWidget = self.margin
+        if rows:
+            target = self._route_rows.get(key, rows[min(index, len(rows) - 1)]).button
+        target.setFocus(Qt.FocusReason.OtherFocusReason)
+
+        def reveal() -> None:
+            area = self.findChild(QScrollArea)
+            if area is not None and target.hasFocus():
+                area.ensureWidgetVisible(target, 0, theme.SPACE[1])
+
+        # Wait for the replacement rows to receive their geometry.
+        QTimer.singleShot(0, target, reveal)
 
     def _draw_rank(self) -> None:
         rank = self.chart.report
