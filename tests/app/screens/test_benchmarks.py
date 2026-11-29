@@ -7,13 +7,16 @@ from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QFontMetrics, QPainter
+from PySide6.QtGui import QFontMetrics, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QLabel,
     QLineEdit,
+    QPushButton,
+    QScrollArea,
     QTableWidget,
+    QTextEdit,
     QWidget,
 )
 from pytestqt.qtbot import QtBot
@@ -52,6 +55,19 @@ def _screen(env: dict[str, str], qtbot: QtBot) -> BenchmarksScreen:
 def _texts(widget: QWidget) -> list[str]:
     return [
         line.text() for line in widget.findChildren(QLabel) if line.isVisibleTo(widget)
+    ]
+
+
+def _route_buttons(screen: BenchmarksScreen) -> list[QPushButton]:
+    return [routes.button for routes in screen._route_rows.values()]
+
+
+def _route_texts(screen: BenchmarksScreen) -> list[str]:
+    return [
+        text
+        for details in screen.findChildren(QTextEdit)
+        if details.isVisibleTo(screen)
+        for text in details.toPlainText().splitlines()
     ]
 
 
@@ -182,8 +198,8 @@ def test_saved_lead_settings_use_the_same_report_in_a_new_screen(
     reference = "Highest score: GPT-6.3 · high — 64.8 points · $0.8 per Index task"
     assert reference in _texts(screen)
     assert "low · 2026-06-01" in _texts(screen)
-    assert "Codex · gpt-6.2-sol @ low" in _texts(screen)
-    assert "OpenCode · openrouter/openai/gpt-6.2-sol @ low" in _texts(screen)
+    assert {"59.8", "5", "0.01"} <= set(_texts(screen))
+    assert _route_texts(screen) == []
 
     with qtbot.waitSignal(screen.context.settings_changed):
         screen.one_per_model.click()
@@ -211,6 +227,9 @@ def test_saved_lead_settings_use_the_same_report_in_a_new_screen(
     assert screen.rank_status.text() == "Best comparable score 64.8 · Cutoff 64.8"
     assert "1. GPT-6.3" in _texts(screen)
     assert "1. GPT-6.2 Sol" not in _texts(screen)
+    [best] = _route_buttons(screen)
+    best.click()
+    assert _route_texts(screen) == ["Codex · gpt-6.3 @ high"]
 
     new_screen = _screen(env, qtbot)
     assert new_screen.margin.closed_text() == "0"
@@ -219,6 +238,74 @@ def test_saved_lead_settings_use_the_same_report_in_a_new_screen(
     assert new_screen.lead_apps["opencode"].isChecked()
     assert not new_screen.lead_apps["all"].isChecked()
     assert new_screen.chart.report == screen.chart.report
+    assert _route_texts(new_screen) == []
+    assert comparable == []
+
+
+def test_recommendation_expansion_and_focus_follow_the_saved_pairs(
+    env: dict[str, str],
+    qtbot: QtBot,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    comparable: list[object],
+) -> None:
+    screen = _screen(env, qtbot)
+    screen.resize(576, 480)
+    screen.show()
+    with qtbot.waitActive(screen):
+        screen.activateWindow()
+    widgets.install_focus_tracking(qapp)
+    area = screen.findChild(QScrollArea)
+    assert area is not None
+    viewport = area.viewport()
+    low, high, _ = _route_buttons(screen)
+    low.click()
+    low.setFocus()
+    qtbot.keyClick(screen, Qt.Key.Key_Tab)
+    assert qapp.focusWidget() is high
+    qtbot.keyClick(high, Qt.Key.Key_Space)
+
+    sol_high = _row("GPT-6.2 Sol", "high", 61.2, 0.12)
+    best = _row("GPT-6.3", "high", 64.8, 0.8)
+    _index(env, monkeypatch, sol_high, best)
+    _wait_for_report(screen, qtbot)
+    first, second = _route_buttons(screen)
+    assert first is not high
+    assert widgets.focus_visible(first)
+    qtbot.waitUntil(
+        lambda: viewport.rect().contains(first.mapTo(viewport, first.rect().center()))
+    )
+    assert first.isChecked() and not second.isChecked()
+    assert _route_texts(screen) == ["Codex · gpt-6.2-sol @ high"]
+
+    configured: Observation = {**sol_high, "configuration": "Standard"}
+    _index(env, monkeypatch, configured, best)
+    _wait_for_report(screen, qtbot)
+    first, second = _route_buttons(screen)
+    assert qapp.focusWidget() is first
+    assert "Standard" in first.accessibleName()
+    assert _route_texts(screen) == []
+
+    qtbot.keyClick(screen, Qt.Key.Key_Tab)
+    assert qapp.focusWidget() is second
+    qtbot.keyClick(second, Qt.Key.Key_Space)
+    _index(env, monkeypatch, configured)
+    _wait_for_report(screen, qtbot)
+    [first] = _route_buttons(screen)
+    assert qapp.focusWidget() is first
+    assert _route_texts(screen) == []
+
+    _connections(env)
+    _wait_for_report(screen, qtbot)
+    assert not _route_buttons(screen)
+    assert qapp.focusWidget() is screen.margin
+
+    screen.aa_key.setFocus()
+    _connections(env, "codex")
+    _wait_for_report(screen, qtbot)
+    assert _route_buttons(screen)
+    assert _route_texts(screen) == []
+    assert qapp.focusWidget() is screen.aa_key
     assert comparable == []
 
 
@@ -634,6 +721,98 @@ def test_chart_and_table_render_at_minimum_width_with_zero_and_ties(
     assert no_refresh == []
 
 
+@pytest.mark.parametrize("mode", ["light", "dark"])
+def test_expanded_routes_wrap_and_remain_selectable_at_minimum_width(
+    env: dict[str, str],
+    qtbot: QtBot,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    no_refresh: list[object],
+    mode: str,
+) -> None:
+    from .test_common import assert_screen_fits  # pyrefly: ignore[missing-import]
+
+    previous_mode = theme.current_mode()
+    theme.apply(qapp, mode)
+    try:
+        sol_selector = f"provider<&>{'x' * 100}/openai/gpt{'_' * 85}6.2-sol"
+        opus_selector = f"{'y' * 100}/anthropic/claude-opus-5.5"
+        _connections(env, "claude", "opencode")
+        _catalogue(env, "claude", models.Model("opus", "Opus", ("high",)))
+        _catalogue(
+            env,
+            "opencode",
+            models.Model(sol_selector, "Sol", ("high",)),
+            models.Model(opus_selector, "Opus", ("high",)),
+        )
+        _index(
+            env,
+            monkeypatch,
+            _row("GPT-6.2 Sol", "high", 60, 0.15),
+            {
+                **_row("Claude Opus 5.5", "high", 64.8, 0.35),
+                "model_creator": "Anthropic",
+                "configuration": "Default Fallback",
+            },
+        )
+        screen = _screen(env, qtbot)
+        screen.resize(576, 480)
+        screen.show()
+        with qtbot.waitActive(screen):
+            screen.activateWindow()
+        first, second = _route_buttons(screen)
+        first.click()
+        second.click()
+        qtbot.waitUntil(lambda: assert_screen_fits(screen))
+        assert screen.size().width() == 576
+        assert _route_texts(screen) == [
+            f"OpenCode · {sol_selector} @ high",
+            "Claude · opus @ high (family selector)",
+            f"OpenCode · {opus_selector} @ high",
+        ]
+
+        area = screen.findChild(QScrollArea)
+        assert area is not None
+        sol, opus = (
+            edit for edit in screen.findChildren(QTextEdit) if edit.isVisible()
+        )
+        for details, selector, next_button in (
+            (sol, sol_selector, second),
+            (opus, opus_selector, screen.aa_key),
+        ):
+            viewport = details.viewport()
+            offset = details.toPlainText().index(selector)
+            start = QTextCursor(details.document())
+            start.setPosition(offset)
+            end = QTextCursor(details.document())
+            end.setPosition(offset + len(selector))
+            assert details.cursorRect(end).top() > details.cursorRect(start).top()
+            assert viewport.rect().contains(details.cursorRect(start))
+            assert viewport.rect().contains(details.cursorRect(end))
+
+            area.ensureWidgetVisible(details)
+            qtbot.mousePress(
+                viewport,
+                Qt.MouseButton.LeftButton,
+                pos=details.cursorRect(start).center(),
+            )
+            qtbot.mouseMove(viewport, details.cursorRect(end).center())
+            qtbot.mouseRelease(
+                viewport,
+                Qt.MouseButton.LeftButton,
+                pos=details.cursorRect(end).center(),
+            )
+            assert details.textCursor().selectedText() == selector
+            assert qapp.focusWidget() is details
+            qtbot.keyClick(details, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+            assert qapp.clipboard().text() == selector
+            qtbot.keyClick(details, Qt.Key.Key_Tab)
+            assert qapp.focusWidget() is next_button
+    finally:
+        theme.apply(qapp, previous_mode)
+    assert no_refresh == []
+
+
 def test_cost_scale_handles_zero_and_spreads_low_costs() -> None:
     assert _scale_cost(0) == 0
     assert _scale_cost(0.125) == 0.5
@@ -773,6 +952,13 @@ def test_benchmarks_navigation_and_keyboard_order(
     widgets.install_focus_tracking(qapp)
     screen.margin.setFocus(Qt.FocusReason.TabFocusReason)
     assert widgets.focus_visible(screen.margin)
+    low, high, best = _route_buttons(screen)
+    assert _route_texts(screen) == []
+    assert "GPT-6.2 Sol · low" in low.accessibleName()
+    assert "GPT-6.2 Sol · high" in high.accessibleName()
+    assert all(
+        button.accessibleDescription() == "Collapsed" for button in (low, high, best)
+    )
     steps: list[QWidget] = [
         screen._lead_rows[1].info,
         screen.lead_apps["all"],
@@ -780,12 +966,38 @@ def test_benchmarks_navigation_and_keyboard_order(
         screen.lead_apps["opencode"],
         screen._lead_rows[2].info,
         screen.one_per_model,
-        screen.aa_key,
+        low,
     ]
     for target in steps:
         qtbot.keyClick(window, Qt.Key.Key_Tab)
         assert qapp.focusWidget() is target
         assert widgets.focus_visible(target)
+
+    low_routes = [
+        "Codex · gpt-6.2-sol @ low",
+        "OpenCode · openrouter/openai/gpt-6.2-sol @ low",
+    ]
+    qtbot.keyClick(low, Qt.Key.Key_Space)
+    assert widgets.focus_visible(low)
+    assert low.isChecked() and low.accessibleDescription() == "Expanded"
+    assert _route_texts(screen) == low_routes
+
+    qtbot.keyClick(window, Qt.Key.Key_Tab)
+    assert qapp.focusWidget() is high
+    qtbot.mouseClick(high, Qt.MouseButton.LeftButton)
+    high_route = "Codex · gpt-6.2-sol @ high"
+    assert high.hasFocus() and high.accessibleDescription() == "Expanded"
+    assert _route_texts(screen) == [*low_routes, high_route]
+
+    qtbot.keyClick(window, Qt.Key.Key_Backtab)
+    assert widgets.focus_visible(low)
+    qtbot.keyClick(low, Qt.Key.Key_Space)
+    assert not low.isChecked() and low.accessibleDescription() == "Collapsed"
+    assert high.isChecked() and _route_texts(screen) == [high_route]
+    for target in (high, best, screen.aa_key):
+        qtbot.keyClick(window, Qt.Key.Key_Tab)
+        assert widgets.focus_visible(target)
+
     scope = screen.lead_apps["all"]
     with qtbot.waitSignal(context.settings_changed, timeout=5000):
         qtbot.mouseClick(scope, Qt.MouseButton.LeftButton)
