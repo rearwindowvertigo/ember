@@ -309,6 +309,50 @@ def test_recommendation_expansion_and_focus_follow_the_saved_pairs(
     assert comparable == []
 
 
+def test_saved_report_redraw_keeps_route_focus_while_window_is_inactive(
+    env: dict[str, str],
+    qtbot: QtBot,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    comparable: list[object],
+) -> None:
+    window = MainWindow(_context(env, qtbot), has_tray=False, quit_app=lambda: None)
+    qtbot.addWidget(window)
+    window.show()
+    window.show_screen("benchmarks")
+    screen = window.screen_widget("benchmarks")
+    assert isinstance(screen, BenchmarksScreen)
+    _wait_for_report(screen, qtbot)
+    with qtbot.waitActive(window):
+        window.activateWindow()
+    _, high, _ = _route_buttons(screen)
+    high.setFocus(Qt.FocusReason.TabFocusReason)
+    qtbot.keyClick(high, Qt.Key.Key_Space)
+    assert high.hasFocus() and high.isChecked()
+
+    other = QLineEdit()
+    qtbot.addWidget(other)
+    other.show()
+    with qtbot.waitActive(other):
+        other.activateWindow()
+    assert not high.hasFocus() and window.focusWidget() is high
+    _index(
+        env,
+        monkeypatch,
+        _row("GPT-6.2 Sol", "high", 61.2, 0.12),
+        _row("GPT-6.3", "high", 64.8, 0.8),
+    )
+    _wait_for_report(screen, qtbot)
+    replacement, _ = _route_buttons(screen)
+    assert replacement is not high and replacement.isChecked()
+    assert qapp.activeWindow() is other
+    with qtbot.waitActive(window):
+        window.activateWindow()
+    assert qapp.focusWidget() is replacement
+    assert _route_texts(screen) == ["Codex · gpt-6.2-sol @ high"]
+    assert comparable == []
+
+
 def test_reference_uses_the_cheapest_top_score_from_all_comparable_pairs(
     env: dict[str, str],
     qtbot: QtBot,

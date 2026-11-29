@@ -895,11 +895,13 @@ class BenchmarksScreen(QWidget):
         expanded = {
             key for key, routes in previous.items() if routes.button.isChecked()
         }
+        # The window remembers its focused child while another window is active.
+        focused_widget = self.window().focusWidget()
         focused = next(
             (
                 (index, key)
                 for index, (key, routes) in enumerate(previous.items())
-                if routes.button.hasFocus() or routes.hasFocus()
+                if focused_widget in (routes.button, routes)
             ),
             None,
         )
@@ -913,6 +915,8 @@ class BenchmarksScreen(QWidget):
         target: QWidget = self.margin
         if rows:
             target = self._route_rows.get(key, rows[min(index, len(rows) - 1)]).button
+            # A new layout child must be shown before it can take focus.
+            target.show()
         target.setFocus(Qt.FocusReason.OtherFocusReason)
 
         def reveal() -> None:
