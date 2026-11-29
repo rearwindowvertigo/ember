@@ -1,6 +1,7 @@
 import gc
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -905,6 +906,19 @@ import threading
 from ember.app.main import _CrashLog
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+if sys.platform == "linux":
+    import ctypes
+
+    # A piped core handler can run even with RLIMIT_CORE set to zero.
+    PR_SET_DUMPABLE = 4
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = (ctypes.c_int,)
+    prctl.restype = ctypes.c_int
+    zero = ctypes.c_ulong(0)  # prctl reads its variadic arguments as unsigned long.
+    if prctl(PR_SET_DUMPABLE, zero, zero, zero, zero) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, f"prctl(PR_SET_DUMPABLE, 0) failed ({os.strerror(error)})")
+
 log = _CrashLog(json.loads(sys.argv[1]))
 ready = threading.Event()
 finish = threading.Event()
@@ -921,7 +935,7 @@ os.abort()
         timeout=20,
         check=False,
     )
-    assert result.returncode < 0
+    assert result.returncode == -signal.SIGABRT, result.stderr.decode(errors="replace")
     contents = (paths.state_dir(env) / "app-crash.log").read_text()
     assert "Fatal Python error: Aborted" in contents
     assert "waiting_thread" in contents
