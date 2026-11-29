@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.38.0](https://github.com/rearwindowvertigo/ember/compare/v0.37.0...v0.38.0) (2026-11-29)
+
+
+### Added
+
+* **app:** compare Benchmarks picks with the highest-scoring pair ([02d77d0](https://github.com/rearwindowvertigo/ember/commit/02d77d059a0b37a9a5956934f8b7edab1938f924))
+
+
+### Fixed
+
+* **app:** spread out low-cost benchmark points ([959ba0b](https://github.com/rearwindowvertigo/ember/commit/959ba0b0da6728b627bb9576e8ba1059bf188fa2))
+
 ## [0.37.0](https://github.com/rearwindowvertigo/ember/compare/v0.36.2...v0.37.0) (2026-11-28)
 
 
