@@ -3,9 +3,11 @@ import time
 from collections.abc import Mapping
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -21,8 +23,10 @@ from ember.app import theme, widgets
 from ember.app.context import AppContext
 from ember.app.screens.benchmarks import (
     BenchmarksScreen,
+    RecommendationChart,
     _badge_position,
     _scale_cost,
+    _score_ticks,
     _whole_dollar_ticks,
 )
 from ember.app.screens.menu import MenuScreen
@@ -649,11 +653,92 @@ def test_cost_ticks_mark_actual_whole_dollars(maximum: float, ticks: list[int]) 
     assert list(_whole_dollar_ticks(maximum)) == ticks
 
 
-def test_recommendation_badges_separate_three_points_at_the_same_corner() -> None:
+@pytest.mark.parametrize(
+    ("minimum", "maximum", "plot_height", "line_height", "ticks"),
+    [
+        (4, 64.8, 185, 17, range(0, 71, 10)),
+        (4, 64.8, 185, 19, range(0, 81, 20)),
+        (4, 64.8, 332, 17, range(0, 66, 5)),
+        (-4.2, 4.8, 185, 17, range(-6, 7, 2)),
+        (-0.2, 0.2, 185, 17, range(-1, 2)),
+        (0, 0, 185, 17, range(0, 2)),
+        (20, 20, 185, 17, range(20, 22)),
+        (20.25, 20.5, 185, 17, range(20, 22)),
+    ],
+)
+def test_score_ticks_fit_the_extent_height_and_font(
+    minimum: float, maximum: float, plot_height: int, line_height: int, ticks: range
+) -> None:
+    assert _score_ticks(minimum, maximum, plot_height, line_height) == ticks
+
+
+@pytest.mark.parametrize(
+    ("low", "best", "margin", "cutoff", "scores"),
+    [(4, 64.8, "10", 54.8, range(0, 71, 10)), (4, 4.8, "5", -0.2, range(-1, 6))],
+)
+def test_chart_maps_ticks_and_exact_scores_to_the_same_scale(
+    env: dict[str, str],
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    no_refresh: list[object],
+    low: float,
+    best: float,
+    margin: str,
+    cutoff: float,
+    scores: range,
+) -> None:
+    _connections(env, "codex")
+    _catalogue(env, "codex", models.Model("gpt-6.2-sol", "Sol", ("low", "high")))
+    choices.set_settings({choices.BENCHMARK_SCORE_MARGIN: margin}, env=env)
+    _index(
+        env,
+        monkeypatch,
+        _row("GPT-6.2 Sol", "low", low, 0.15),
+        _row("GPT-6.2 Sol", "high", best, 0.8),
+    )
+    chart = RecommendationChart()
+    qtbot.addWidget(chart)
+    chart.resize(400, chart.minimumHeight())
+    chart.set_report(benchmark_recommendations.read(env))
+
+    draw_text, draw_ellipse, fill_rect = Mock(), Mock(), Mock()
+    with monkeypatch.context() as patch:
+        patch.setattr(QPainter, "drawText", draw_text)
+        patch.setattr(QPainter, "drawEllipse", draw_ellipse)
+        patch.setattr(QPainter, "fillRect", fill_rect)
+        assert not chart.grab().isNull()
+
+    label_offset = QFontMetrics(theme.font("caption"), chart).ascent() / 2
+    ticks = [
+        (call.args[1], call.args[0].y() - label_offset)
+        for call in draw_text.call_args_list
+        if len(call.args) == 2 and call.args[1].lstrip("-").isdecimal()
+    ]
+    assert [text for text, _ in ticks] == [str(score) for score in scores]
+    bottom, top = ticks[0][1], ticks[-1][1]
+    assert top < bottom
+
+    def expected_y(score: float) -> float:
+        return top + (scores[-1] - score) / (scores[-1] - scores[0]) * (bottom - top)
+
+    assert [y for _, y in ticks] == pytest.approx(
+        [expected_y(score) for score in scores]
+    )
+    assert fill_rect.call_args.args[0].bottom() == pytest.approx(expected_y(cutoff))
+    assert [
+        call.args[0].y() for call in draw_ellipse.call_args_list if call.args[1] == 3.5
+    ] == pytest.approx([expected_y(low), expected_y(best)])
+    assert no_refresh == []
+
+
+@pytest.mark.parametrize("corner", [QPointF(40, 20), QPointF(40, 210)])
+def test_recommendation_badges_separate_three_points_at_the_same_corner(
+    corner: QPointF,
+) -> None:
     plot = QRectF(40, 20, 320, 190)
     badges: list[QPointF] = []
     for _ in range(3):
-        badge = _badge_position(plot.topLeft(), plot, badges)
+        badge = _badge_position(corner, plot, badges)
         assert plot.adjusted(9, 9, -9, -9).contains(badge)
         assert all(
             abs(badge.x() - other.x()) >= 18 or abs(badge.y() - other.y()) >= 18

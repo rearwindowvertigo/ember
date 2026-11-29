@@ -102,6 +102,27 @@ def _whole_dollar_ticks(maximum: float) -> Iterator[int]:
         decade *= 10
 
 
+def _score_ticks(
+    minimum: float, maximum: float, plot_height: float, line_height: int
+) -> range:
+    """Choose the finest round integer ticks that fit the plot height."""
+    # A range that crosses zero needs at least two intervals.
+    interval_limit = max(
+        2 if minimum < 0 < maximum else 1,
+        int(plot_height / (1.5 * line_height)),
+    )
+    lower, upper = math.floor(minimum), math.ceil(maximum)
+    decade = 1
+    while True:
+        for factor in (1, 2, 5):
+            step = factor * decade
+            first = lower // step
+            last = max(first + 1, (upper + step - 1) // step)
+            if last - first <= interval_limit:
+                return range(first * step, last * step + 1, step)
+        decade *= 10
+
+
 def _badge_position(point: QPointF, plot: QRectF, occupied: list[QPointF]) -> QPointF:
     bounds = plot.adjusted(10, 10, -10, -10)
     for dx, dy in (
@@ -113,6 +134,7 @@ def _badge_position(point: QPointF, plot: QRectF, occupied: list[QPointF]) -> QP
         (0, 32),
         (32, 32),
         (-32, 32),
+        (0, -44),
     ):
         candidate = QPointF(
             max(bounds.left(), min(bounds.right(), point.x() + dx)),
@@ -158,8 +180,7 @@ class RecommendationChart(QWidget):
         cost_max = max(point["task_usd"] for point in report["points"]) or 1.0
         scaled_max = _scale_cost(cost_max)
         low = min(cutoff, min(point["score"] for point in report["points"]))
-        padding = (best - low) * 0.08 or max(abs(best) * 0.05, 1.0)
-        score_min, score_max = low - padding, best + padding
+        high = max(cutoff, best)
 
         painter = QPainter(self)
         try:
@@ -167,20 +188,22 @@ class RecommendationChart(QWidget):
             painter.setFont(theme.font("caption"))
             metrics = painter.fontMetrics()
             height = metrics.height()
-            ticks = range(5)
-            scores = [
-                f"{score_min + (score_max - score_min) * (tick / 4):.4g}"
-                for tick in ticks
-            ]
-            costs = [(cost, f"${cost:,}") for cost in _whole_dollar_ticks(cost_max)]
             gutter = theme.SPACE[1]
-            left = max(metrics.horizontalAdvance(tick) for tick in scores) + gutter
+            plot = QRectF(self.rect()).adjusted(
+                0, height + gutter, 0, -2 * height - gutter
+            )
+            if plot.height() <= 20:
+                return
+
+            ticks = _score_ticks(low, high, plot.height(), metrics.lineSpacing())
+            score_min, score_max = ticks[0], ticks[-1]
+            scores = [(tick, str(tick)) for tick in ticks]
+            costs = [(cost, f"${cost:,}") for cost in _whole_dollar_ticks(cost_max)]
+            left = max(metrics.horizontalAdvance(text) for _, text in scores) + gutter
             tick_half_width = metrics.horizontalAdvance(costs[-1][1]) / 2
             right = max(gutter, min(tick_half_width, self.width() / 8))
-            plot = QRectF(self.rect()).adjusted(
-                left, height + gutter, -right, -2 * height - gutter
-            )
-            if plot.width() <= 20 or plot.height() <= 20:
+            plot.adjust(left, 0, -right, 0)
+            if plot.width() <= 20:
                 return
 
             def x(cost: float) -> float:
@@ -202,8 +225,8 @@ class RecommendationChart(QWidget):
             )
             grid = theme.color("border")
             ink = theme.color("text-secondary")
-            for tick in ticks:
-                level = plot.bottom() - plot.height() * (tick / 4)
+            for score, text in scores:
+                level = y(score)
                 painter.setPen(grid)
                 painter.drawLine(
                     QPointF(plot.left(), level), QPointF(plot.right(), level)
@@ -211,10 +234,10 @@ class RecommendationChart(QWidget):
                 painter.setPen(ink)
                 painter.drawText(
                     QPointF(
-                        left - gutter - metrics.horizontalAdvance(scores[tick]),
+                        left - gutter - metrics.horizontalAdvance(text),
                         level + metrics.ascent() / 2,
                     ),
-                    scores[tick],
+                    text,
                 )
 
             next_label_left = 0.0
