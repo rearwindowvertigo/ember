@@ -19,7 +19,12 @@ from pytestqt.qtbot import QtBot
 from ember import benchmark_recommendations, benchmarks, choices, db
 from ember.app import theme, widgets
 from ember.app.context import AppContext
-from ember.app.screens.benchmarks import BenchmarksScreen, _badge_position
+from ember.app.screens.benchmarks import (
+    BenchmarksScreen,
+    _badge_position,
+    _scale_cost,
+    _whole_dollar_ticks,
+)
 from ember.app.screens.menu import MenuScreen
 from ember.app.window import MainWindow
 from ember.benchmark_sources import SOURCES, Observation, SourceError
@@ -574,6 +579,25 @@ def test_chart_and_table_render_at_minimum_width_with_zero_and_ties(
     finally:
         theme.apply(qapp, previous_mode)
     assert no_refresh == []
+
+
+def test_cost_scale_handles_zero_and_spreads_low_costs() -> None:
+    assert _scale_cost(0) == 0
+    assert _scale_cost(0.125) == 0.5
+    assert _scale_cost(0.25) == 1
+    assert _scale_cost(0.25000001) == pytest.approx(1)
+    assert _scale_cost(2) - _scale_cost(1) == pytest.approx(
+        _scale_cost(10) - _scale_cost(5)
+    )
+    assert _scale_cost(5) / _scale_cost(26.54) == pytest.approx(0.71, abs=0.01)
+
+
+@pytest.mark.parametrize(
+    ("maximum", "ticks"),
+    [(0, [0]), (0.99, [0]), (1, [0, 1]), (26.54, [0, 1, 2, 5, 10, 20])],
+)
+def test_cost_ticks_mark_actual_whole_dollars(maximum: float, ticks: list[int]) -> None:
+    assert list(_whole_dollar_ticks(maximum)) == ticks
 
 
 def test_recommendation_badges_separate_three_points_at_the_same_corner() -> None:

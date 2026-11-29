@@ -1,5 +1,7 @@
 """Lead recommendations, benchmark sources and shortlisted worker evidence."""
 
+import math
+from collections.abc import Iterator
 from contextlib import suppress
 from typing import TYPE_CHECKING, cast
 
@@ -53,6 +55,11 @@ MARGIN = choices.BENCHMARK_SCORE_MARGIN
 APPS = choices.BENCHMARK_LEAD_APPS
 ONE_PER_MODEL = choices.BENCHMARK_ONE_PER_MODEL
 
+_LINEAR_COST_LIMIT = 0.25
+_COST_SCALE_NOTE = (
+    f"The cost axis is linear through ${_LINEAR_COST_LIMIT:g} and logarithmic above it."
+)
+
 
 def _plain_label(text: str = "", role: str | None = None) -> QLabel:
     result = label(text, role)
@@ -73,6 +80,25 @@ def _section_title(text: str) -> QLabel:
 
 def _number(value: float) -> str:
     return f"{value:.12g}" if value else "0"
+
+
+def _scale_cost(cost: float) -> float:
+    if cost <= _LINEAR_COST_LIMIT:
+        return cost / _LINEAR_COST_LIMIT
+    # Match the value and slope at the end of the linear section.
+    return 1 + math.log(cost) - math.log(_LINEAR_COST_LIMIT)
+
+
+def _whole_dollar_ticks(maximum: float) -> Iterator[int]:
+    yield 0
+    decade = 1
+    while decade <= maximum:
+        for factor in (1, 2, 5):
+            tick = factor * decade
+            if tick > maximum:
+                return
+            yield tick
+        decade *= 10
 
 
 def _badge_position(point: QPointF, plot: QRectF, occupied: list[QPointF]) -> QPointF:
@@ -113,11 +139,12 @@ class RecommendationChart(QWidget):
     def set_report(self, report: RecommendationReport) -> None:
         """Show the exact scope and recommendation order in the report."""
         self.report = report
-        self.setAccessibleDescription(
+        description = (
             "The chart numbers match the recommendations below."
             if report["recommendations"]
             else report["summary"]
         )
+        self.setAccessibleDescription(f"{_COST_SCALE_NOTE} {description}")
         self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: ARG002, N802
@@ -128,6 +155,7 @@ class RecommendationChart(QWidget):
         best, cutoff = report["best_score"], report["minimum_score"]
         assert best is not None and cutoff is not None
         cost_max = max(point["task_usd"] for point in report["points"]) or 1.0
+        scaled_max = _scale_cost(cost_max)
         low = min(cutoff, min(point["score"] for point in report["points"]))
         padding = (best - low) * 0.08 or max(abs(best) * 0.05, 1.0)
         score_min, score_max = low - padding, best + padding
@@ -143,15 +171,19 @@ class RecommendationChart(QWidget):
                 f"{score_min + (score_max - score_min) * (tick / 4):.4g}"
                 for tick in ticks
             ]
-            costs = [f"{cost_max * (tick / 4):.4g}" for tick in ticks]
+            costs = [(cost, f"${cost:,}") for cost in _whole_dollar_ticks(cost_max)]
             gutter = theme.SPACE[1]
             left = max(metrics.horizontalAdvance(tick) for tick in scores) + gutter
-            right = max(gutter, metrics.horizontalAdvance(costs[-1]) / 2)
+            tick_half_width = metrics.horizontalAdvance(costs[-1][1]) / 2
+            right = max(gutter, min(tick_half_width, self.width() / 8))
             plot = QRectF(self.rect()).adjusted(
                 left, height + gutter, -right, -2 * height - gutter
             )
             if plot.width() <= 20 or plot.height() <= 20:
                 return
+
+            def x(cost: float) -> float:
+                return plot.left() + _scale_cost(cost) / scaled_max * plot.width()
 
             def y(score: float) -> float:
                 return (
@@ -160,10 +192,7 @@ class RecommendationChart(QWidget):
                 )
 
             def position(point: RecommendationPoint) -> QPointF:
-                return QPointF(
-                    plot.left() + point["task_usd"] / cost_max * plot.width(),
-                    y(point["score"]),
-                )
+                return QPointF(x(point["task_usd"]), y(point["score"]))
 
             cutoff_y = y(cutoff)
             painter.fillRect(
@@ -173,10 +202,8 @@ class RecommendationChart(QWidget):
             grid = theme.color("border")
             ink = theme.color("text-secondary")
             for tick in ticks:
-                x = plot.left() + plot.width() * (tick / 4)
                 level = plot.bottom() - plot.height() * (tick / 4)
                 painter.setPen(grid)
-                painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
                 painter.drawLine(
                     QPointF(plot.left(), level), QPointF(plot.right(), level)
                 )
@@ -188,13 +215,22 @@ class RecommendationChart(QWidget):
                     ),
                     scores[tick],
                 )
-                painter.drawText(
-                    QPointF(
-                        x - metrics.horizontalAdvance(costs[tick]) / 2,
-                        plot.bottom() + height,
-                    ),
-                    costs[tick],
+
+            next_label_left = 0.0
+            for cost, text in costs:
+                tick_x = x(cost)
+                label_width = metrics.horizontalAdvance(text)
+                label_left = tick_x - label_width / 2
+                label_right = label_left + label_width
+                if label_left < next_label_left or label_right > self.width():
+                    continue
+                painter.setPen(grid)
+                painter.drawLine(
+                    QPointF(tick_x, plot.top()), QPointF(tick_x, plot.bottom())
                 )
+                painter.setPen(ink)
+                painter.drawText(QPointF(label_left, plot.bottom() + height), text)
+                next_label_left = label_right + gutter
             painter.setPen(ink)
             painter.drawText(QPointF(0, metrics.ascent()), "Index score")
             caption = "USD per Index task"
@@ -474,7 +510,7 @@ class BenchmarksScreen(QWidget):
         result.addWidget(self.chart)
         result.addWidget(
             _plain_label(
-                "The line connects the cost and score frontier. "
+                f"{_COST_SCALE_NOTE} The line connects the cost and score frontier. "
                 "Shading shows scores at or above the cutoff.",
                 "secondary",
             )
