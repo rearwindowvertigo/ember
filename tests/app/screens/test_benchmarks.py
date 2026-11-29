@@ -19,7 +19,12 @@ from pytestqt.qtbot import QtBot
 from ember import benchmark_recommendations, benchmarks, choices, db
 from ember.app import theme, widgets
 from ember.app.context import AppContext
-from ember.app.screens.benchmarks import BenchmarksScreen, _badge_position
+from ember.app.screens.benchmarks import (
+    BenchmarksScreen,
+    _badge_position,
+    _scale_cost,
+    _whole_dollar_ticks,
+)
 from ember.app.screens.menu import MenuScreen
 from ember.app.window import MainWindow
 from ember.benchmark_sources import SOURCES, Observation, SourceError
@@ -170,6 +175,8 @@ def test_saved_lead_settings_use_the_same_report_in_a_new_screen(
     assert screen.rank_status.text() == "Best comparable score 64.8 · Cutoff 59.8"
     assert "1. GPT-6.2 Sol" in _texts(screen)
     assert "3. GPT-6.3" in _texts(screen)
+    reference = "Highest score: GPT-6.3 · high — 64.8 points · $0.8 per Index task"
+    assert reference in _texts(screen)
     assert "low · 2026-06-01" in _texts(screen)
     assert "Codex · gpt-6.2-sol @ low" in _texts(screen)
     assert "OpenCode · openrouter/openai/gpt-6.2-sol @ low" in _texts(screen)
@@ -184,6 +191,10 @@ def test_saved_lead_settings_use_the_same_report_in_a_new_screen(
         screen.lead_apps["codex"].click()
     _wait_for_report(screen, qtbot)
     assert screen.rank_status.text() == "Best comparable score 59.8 · Cutoff 54.8"
+    reference = "Highest score: GPT-6.2 Sol · low — 59.8 points · $0.01 per Index task"
+    assert reference in _texts(screen)
+    assert "100.0% of reference score" in _texts(screen)
+    assert "100.0% of reference cost" in _texts(screen)
     assert screen.lead_apps["opencode"].isChecked()
     assert not screen.lead_apps["all"].isChecked()
 
@@ -205,6 +216,47 @@ def test_saved_lead_settings_use_the_same_report_in_a_new_screen(
     assert not new_screen.lead_apps["all"].isChecked()
     assert new_screen.chart.report == screen.chart.report
     assert comparable == []
+
+
+def test_reference_uses_the_cheapest_top_score_from_all_comparable_pairs(
+    env: dict[str, str],
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    no_refresh: list[object],
+) -> None:
+    _connections(env, "codex")
+    _catalogue(
+        env,
+        "codex",
+        models.Model("gpt-6.2-sol", "Sol", ("high", "xhigh", "max")),
+        models.Model("gpt-6.3", "GPT-6.3", ("high", "max")),
+    )
+    choices.set_settings({choices.BENCHMARK_SCORE_MARGIN: "10"}, env=env)
+    _index(
+        env,
+        monkeypatch,
+        _row("GPT-6.2 Sol", "high", 54.8, 0.5636),
+        _row("GPT-6.2 Sol", "xhigh", 55.6, 0.648),
+        _row("GPT-6.2 Sol", "max", 57.3, 1.0144),
+        {**_row("GPT-6.3", "max", 64.8, 26.5386), "configuration": "Standard"},
+        _row("GPT-6.3", "high", 64.8, 30),
+    )
+    screen = _screen(env, qtbot)
+    assert screen.chart.report is not None
+    assert [point["model"] for point in screen.chart.report["recommendations"]] == [
+        "GPT-6.2 Sol"
+    ] * 3
+    assert {
+        "Highest score: GPT-6.3 · max · Standard — 64.8 points · "
+        "$26.5386 per Index task",
+        "84.6% of reference score",
+        "85.8% of reference score",
+        "88.4% of reference score",
+        "2.1% of reference cost",
+        "2.4% of reference cost",
+        "3.8% of reference cost",
+    } <= set(_texts(screen))
+    assert no_refresh == []
 
 
 def test_cache_creation_dynamic_all_and_unavailable_explicit_choices(
@@ -571,9 +623,30 @@ def test_chart_and_table_render_at_minimum_width_with_zero_and_ties(
         assert "2. GPT-6 Alpha" in _texts(screen)
         assert "3. GPT-6 Beta" in _texts(screen)
         assert screen.rank_status.text() == "Best comparable score 0 · Cutoff 0"
+        assert "$0 difference" in _texts(screen)
+        assert not any("of reference score" in text for text in _texts(screen))
     finally:
         theme.apply(qapp, previous_mode)
     assert no_refresh == []
+
+
+def test_cost_scale_handles_zero_and_spreads_low_costs() -> None:
+    assert _scale_cost(0) == 0
+    assert _scale_cost(0.125) == 0.5
+    assert _scale_cost(0.25) == 1
+    assert _scale_cost(0.25000001) == pytest.approx(1)
+    assert _scale_cost(2) - _scale_cost(1) == pytest.approx(
+        _scale_cost(10) - _scale_cost(5)
+    )
+    assert _scale_cost(5) / _scale_cost(26.54) == pytest.approx(0.71, abs=0.01)
+
+
+@pytest.mark.parametrize(
+    ("maximum", "ticks"),
+    [(0, [0]), (0.99, [0]), (1, [0, 1]), (26.54, [0, 1, 2, 5, 10, 20])],
+)
+def test_cost_ticks_mark_actual_whole_dollars(maximum: float, ticks: list[int]) -> None:
+    assert list(_whole_dollar_ticks(maximum)) == ticks
 
 
 def test_recommendation_badges_separate_three_points_at_the_same_corner() -> None:
