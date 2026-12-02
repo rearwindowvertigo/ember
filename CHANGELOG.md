@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.40.0](https://github.com/rearwindowvertigo/ember/compare/v0.39.2...v0.40.0) (2026-12-02)
+
+
+### Added
+
+* **app:** add a heatmap to the Artificial Analysis effort matrix ([dc7cb3a](https://github.com/rearwindowvertigo/ember/commit/dc7cb3a685cb15cc011b3e11752e2585543084f5))
+* **app:** show hover details on Benchmarks charts ([cdd8e6a](https://github.com/rearwindowvertigo/ember/commit/cdd8e6a9d6cacad19bb2c87f5f0c3ff41a588a7c))
+
+
+### Fixed
+
+* **app:** make Benchmarks evidence cards collapsible ([39b2834](https://github.com/rearwindowvertigo/ember/commit/39b28348cb222c2f5fb3c1a3fe47ae9f5b6a1e28))
+* **app:** preserve route tab order during report redraw ([c2d0967](https://github.com/rearwindowvertigo/ember/commit/c2d0967141188edd43c82f6f38a704d956f32562))
+* **app:** space the Overview chevron and type icon ([73ac968](https://github.com/rearwindowvertigo/ember/commit/73ac968798172b2cea6beee1643f7308e2115826))
+
 ## [0.39.2](https://github.com/rearwindowvertigo/ember/compare/v0.39.1...v0.39.2) (2026-12-02)
 
 
