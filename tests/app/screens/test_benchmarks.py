@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
-    QTableWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -34,6 +33,7 @@ from ember.app.screens.benchmarks import (
     _score_ticks,
     _whole_dollar_ticks,
 )
+from ember.app.screens.effort_matrix import EffortMatrixDialog
 from ember.app.screens.menu import MenuScreen
 from ember.app.window import MainWindow
 from ember.benchmark_sources import SOURCES, Observation, SourceError
@@ -705,35 +705,40 @@ def test_masked_key_cancellation_and_effort_matrix(
         screen.aa_key.click()
 
     screen.refresh_button.click()
-    qtbot.waitUntil(lambda: "last checked" in screen.aa_status.text())
+    qtbot.waitUntil(
+        lambda: (
+            screen.aa_matrix.isEnabled() and "last checked" in screen.aa_status.text()
+        )
+    )
     assert calls == ["fixture-key"]
-    assert screen.aa_matrix.isEnabled()
     assert "Artificial Analysis model reference" in _texts(screen)
 
+    opened = False
+
     def matrix(dialog: QDialog) -> int:
-        table = dialog.findChild(QTableWidget)
-        assert table is not None
-
-        def cell(row: int, column: int) -> str:
-            item = table.item(row, column)
-            assert item is not None
-            return item.text()
-
-        assert table.rowCount() == 10
-        assert cell(0, 2) == "low"
-        assert cell(0, 3) == cell(0, 4) == ""
-        assert cell(1, 1) == "Claude Opus 5.5 · Default Fallback"
-        assert cell(1, 2) == "medium (preferred)"
-        assert cell(1, 3) == "55"
-        assert cell(1, 4) == "1.2500"
-        assert cell(5, 0) == "claude:sonnet"
-        assert cell(5, 2) == "low (preferred)"
-        assert cell(5, 3) == cell(5, 4) == ""
+        nonlocal opened
+        opened = True
+        assert isinstance(dialog, EffortMatrixDialog)
+        assert dialog.view.value() == "heatmap"
+        heatmap = dialog.heatmap.model()
+        assert heatmap.rowCount() == 2
+        assert heatmap.index(0, 1).data() == "—"
+        assert heatmap.index(0, 2).data() == "55 (preferred)"
+        assert heatmap.index(1, 0).data() == "claude:sonnet"
+        assert heatmap.index(1, 1).data() == "— (preferred)"
+        dialog.view.buttons()[1].click()
+        details = dialog.details.model()
+        assert details.rowCount() == 10
+        [measured] = dialog.details.findItems("1.2500", Qt.MatchFlag.MatchExactly)
+        row = measured.row()
+        assert details.index(row, 1).data() == "Claude Opus 5.5"
+        assert details.index(row, 3).data() == "Default Fallback"
         return QDialog.DialogCode.Rejected
 
     with monkeypatch.context() as patch:
         patch.setattr(QDialog, "exec", matrix)
         screen.aa_matrix.click()
+    assert opened
     screen.aa_remove.click()
     qtbot.waitUntil(screen.aa_matrix.isHidden)
     assert screen.aa_key.text() == "Add API key"

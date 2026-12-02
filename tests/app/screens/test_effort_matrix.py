@@ -152,7 +152,7 @@ def test_routes_effort_order_and_keyboard_details(
             "medium (preferred)",
             "medium configuration",
             "50",
-            "1",
+            "1.0000",
         )
     )
     table.setCurrentCell(row, 1)
@@ -193,13 +193,13 @@ def test_filters_preserve_scale_and_require_one_passing_pair(
     assert excluded.foreground().color() == theme.color("text-muted")
     dialog.metric_choice.buttons()[1].click()
     assert _item(heat, 0, 3).background().color() == cost_color
-    assert _item(heat, 0, 4).text() == "10"
-    assert _item(heat, 0, 2).text() == "0"
+    assert _item(heat, 0, 4).text() == "10.0000"
+    assert _item(heat, 0, 2).text() == "0.0000"
     assert _item(heat, 0, 5).text() == "—"
     dialog.view.buttons()[1].click()
     assert _column(dialog.details, 2) == ["medium (preferred)"]
     dialog.view.buttons()[0].click()
-    assert _item(heat, 0, 3).text() == "1 (preferred)"
+    assert _item(heat, 0, 3).text() == "1.0000 (preferred)"
     dialog.minimum.setText("89")
     assert heat.rowCount() == 0 and "0 models" in dialog.count.text()
     dialog.clear.click()
@@ -337,7 +337,7 @@ def test_theme_scales_focus_and_open_filters_fit(
                 assert _item(heat, 0, 2).background().color() == (
                     strong if choice else weak
                 )
-                assert ("log1p" if choice else "linear") in dialog.legend.text()
+                assert ("logarithmic" if choice else "linear") in dialog.legend.text()
             heat.setCurrentCell(0, 3)
             heat.setFocus(Qt.FocusReason.TabFocusReason)
             assert widgets.focus_visible(heat)

@@ -30,19 +30,15 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QDialog,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSpacerItem,
-    QTableWidget,
-    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -67,6 +63,7 @@ from ember.app.screens.common import (
     sentence,
     titled_card,
 )
+from ember.app.screens.effort_matrix import EffortMatrixDialog
 from ember.benchmark_recommendations import (
     RecommendationPoint,
     RecommendationReport,
@@ -75,7 +72,6 @@ from ember.benchmark_recommendations import (
 from ember.benchmark_sources import (
     AA_KEY_URL,
     AA_TERMS_URL,
-    AA_URL,
     SOURCES,
     Observation,
 )
@@ -1411,82 +1407,8 @@ class BenchmarksScreen(QWidget):
 
     def _show_aa_matrix(self) -> None:
         report = self._worker_report
-        if report is None:
+        if report is None or not self.aa_matrix.isEnabled():
             return
-        shortlist = report["workers"] | report["other_shortlisted_workers"]
-        references = [
-            (name, worker["effort"], reference)
-            for name, worker in shortlist.items()
-            if (reference := worker.get("model_reference")) is not None
-        ]
-        if not references:
-            return
-        source = report["sources"][references[0][2]["source"]]
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Artificial Analysis effort matrix")
-        dialog.resize(830, 550)
-        layout = QVBoxLayout(dialog)
-        margin = theme.SPACE[5]
-        layout.setContentsMargins(margin, margin, margin, margin)
-        subtitle = label(
-            f'<a href="{AA_URL}">Artificial Analysis Intelligence Index</a>'
-            f" · Edition {source['edition']}"
-        )
-        subtitle.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
-        subtitle.setOpenExternalLinks(True)
-        layout.addWidget(subtitle)
-        layout.addWidget(
-            label(
-                "Model-level references. Unavailable results are blank. "
-                "Fixed Team choices use the preferred effort. Automatic choices "
-                "use models in the Routing pool.",
-                "secondary",
-            )
-        )
-        if any(not ref["effort_catalog_available"] for _, _, ref in references):
-            layout.addWidget(
-                label("Some effort lists are missing. Refresh model lists in Engines.")
-            )
-        headings = (
-            "Shortlisted model",
-            "Tested release",
-            "Effort",
-            "Index score",
-            "USD / task",
-        )
-        table = QTableWidget(0, len(headings))
-        table.setAccessibleName("Model references by release and effort")
-        table.setHorizontalHeaderLabels(headings)
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.verticalHeader().hide()
-        header = table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for name, preferred, reference in references:
-            for effort, observation in (reference["efforts"] or {"": None}).items():
-                metrics = {} if observation is None else observation["metrics"]
-                score = metrics.get("intelligence_index")
-                cost = metrics.get("task_usd")
-                release = reference["model"] or ""
-                if observation and (configuration := observation.get("configuration")):
-                    release += f" · {configuration}"
-                cells = (
-                    name,
-                    release,
-                    f"{effort} (preferred)" if effort == preferred else effort,
-                    "" if score is None else f"{score:g}",
-                    "" if cost is None else f"{cost:.4f}",
-                )
-                index = table.rowCount()
-                table.insertRow(index)
-                for column, text in enumerate(cells):
-                    item = QTableWidgetItem(text)
-                    item.setToolTip(text)
-                    table.setItem(index, column, item)
-        layout.addWidget(table)
-        close = widgets.button("Close", "secondary")
-        close.clicked.connect(dialog.accept)
-        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        dialog = EffortMatrixDialog(report, self)
         dialog.exec()
         dialog.deleteLater()

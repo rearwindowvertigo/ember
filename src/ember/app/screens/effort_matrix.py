@@ -66,8 +66,10 @@ def _value(observation: Observation | None, metric: str) -> float | None:
     return observation["metrics"].get(metric) if observation is not None else None
 
 
-def _number(value: float | None) -> str:
-    return _MISSING if value is None else f"{value:.12g}"
+def _number(value: float | None, metric: str) -> str:
+    if value is None:
+        return _MISSING
+    return f"{value:.4f}" if metric == _COST else f"{value:g}"
 
 
 @dataclass(frozen=True)
@@ -136,8 +138,8 @@ def _passes(
 class _NumberItem(QTableWidgetItem):
     """Compare the saved measurements and keep missing results last."""
 
-    def __init__(self, value: float | None) -> None:
-        super().__init__(_number(value))
+    def __init__(self, value: float | None, metric: str) -> None:
+        super().__init__(_number(value, metric))
         self.value = value
 
     def __lt__(self, other: QTableWidgetItem) -> bool:
@@ -228,6 +230,13 @@ class EffortMatrixDialog(QDialog):
         title.setOpenExternalLinks(True)
         title.setFont(theme.font("heading"))
         layout.addWidget(title)
+        layout.addWidget(
+            label(
+                "Model-level references. Fixed Team choices use the preferred effort. "
+                "Automatic choices use models in the Routing pool.",
+                "secondary",
+            )
+        )
         if any(
             not model.reference["effort_catalog_available"] for model in self._models
         ):
@@ -249,9 +258,10 @@ class EffortMatrixDialog(QDialog):
         self.legend = label("", "secondary")
         layout.addWidget(self.legend)
         self.heatmap = _table("Effort heatmap", ("Shortlisted model", *self._efforts))
-        # Keep effort columns in view even when a provider selector is very long.
-        # The detail table retains the full width of the route and configuration.
-        self.heatmap.horizontalHeader().setMaximumSectionSize(280)
+        # Start with room for effort columns while allowing longer routes to be read.
+        self.heatmap.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Interactive
+        )
         self.heatmap.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.details = _table(
             "Model references by release and effort", _DETAIL_HEADINGS
@@ -271,6 +281,8 @@ class EffortMatrixDialog(QDialog):
         self.metric_choice.changed.connect(self._refresh)
         theme.signals.changed.connect(self._apply_theme)
         self._apply_theme()
+        self.heatmap.resizeColumnToContents(0)
+        self.heatmap.setColumnWidth(0, min(self.heatmap.columnWidth(0), 280))
 
     def _add_filters(self, layout: QVBoxLayout) -> None:
         self.search = _field("Search app, model or tested release")
@@ -430,10 +442,10 @@ class EffortMatrixDialog(QDialog):
             swatches.append(
                 f'<span style="background-color:{background.name()};'
                 f'color:{ink.name()}">'
-                f"&nbsp;{_number(value)}&nbsp;</span>"
+                f"&nbsp;{_number(value, scale.metric)}&nbsp;</span>"
             )
         description = (
-            "Lower cost is stronger · log1p spacing"
+            "Lower cost is stronger · logarithmic scale"
             if cost
             else "Higher score is stronger · linear spacing"
         )
@@ -446,9 +458,10 @@ class EffortMatrixDialog(QDialog):
         row = self.heatmap.rowCount()
         self.heatmap.insertRow(row)
         self.heatmap.setItem(row, 0, QTableWidgetItem(model.route))
+        metric = self.metric_choice.value()
         for col, effort in enumerate(self._efforts, 1):
-            value = _value(model.efforts.get(effort), self.metric_choice.value())
-            text = _number(value)
+            value = _value(model.efforts.get(effort), metric)
+            text = _number(value, metric)
             if effort == model.preferred:
                 text += " (preferred)"
             item = QTableWidgetItem(text)
@@ -484,4 +497,6 @@ class EffortMatrixDialog(QDialog):
             ):
                 self.details.setItem(row, col, QTableWidgetItem(text))
             for col, (metric, _) in enumerate(_METRICS, 4):
-                self.details.setItem(row, col, _NumberItem(_value(observation, metric)))
+                self.details.setItem(
+                    row, col, _NumberItem(_value(observation, metric), metric)
+                )
