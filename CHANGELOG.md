@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.39.1](https://github.com/rearwindowvertigo/ember/compare/v0.39.0...v0.39.1) (2026-12-02)
+
+
+### Fixed
+
+* **panels:** preflight Codex trust and retry unstarted members ([1fb19b5](https://github.com/rearwindowvertigo/ember/commit/1fb19b5cbd932847c583c72e3c8f55067ea865da))
+
 ## [0.39.0](https://github.com/rearwindowvertigo/ember/compare/v0.38.0...v0.39.0) (2026-11-29)
 
 
