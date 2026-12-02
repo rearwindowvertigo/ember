@@ -23,7 +23,7 @@ hooks:
 
 # Ember
 
-Skill version: 0.39.0 <!-- x-release-please-version -->
+Skill version: 0.39.1 <!-- x-release-please-version -->
 
 ## Role
 
