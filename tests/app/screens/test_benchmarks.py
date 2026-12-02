@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QFontMetrics, QPainter, QTextCursor
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtGui import QFontMetrics, QMouseEvent, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -15,8 +15,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
-    QTableWidget,
     QTextEdit,
+    QVBoxLayout,
     QWidget,
 )
 from pytestqt.qtbot import QtBot
@@ -28,10 +28,12 @@ from ember.app.screens.benchmarks import (
     BenchmarksScreen,
     RecommendationChart,
     _badge_position,
+    _chart_hit,
     _scale_cost,
     _score_ticks,
     _whole_dollar_ticks,
 )
+from ember.app.screens.effort_matrix import EffortMatrixDialog
 from ember.app.screens.menu import MenuScreen
 from ember.app.window import MainWindow
 from ember.benchmark_sources import SOURCES, Observation, SourceError
@@ -309,6 +311,26 @@ def test_recommendation_expansion_and_focus_follow_the_saved_pairs(
     assert comparable == []
 
 
+def test_route_buttons_accept_tab_immediately_after_redraw(
+    env: dict[str, str], qtbot: QtBot, comparable: list[object]
+) -> None:
+    screen = _screen(env, qtbot)
+    screen.show()
+    with qtbot.waitActive(screen):
+        screen.activateWindow()
+    report = screen.chart.report
+    assert report is not None
+    original, _, _ = _route_buttons(screen)
+    original.setFocus(Qt.FocusReason.TabFocusReason)
+
+    screen._draw_recommendations(report)
+    first, second, _ = _route_buttons(screen)
+    assert first is not original and first.hasFocus()
+    qtbot.keyClick(screen, Qt.Key.Key_Tab)
+    assert second.hasFocus()
+    assert comparable == []
+
+
 def test_saved_report_redraw_keeps_route_focus_while_window_is_inactive(
     env: dict[str, str],
     qtbot: QtBot,
@@ -510,6 +532,65 @@ def test_rapid_saves_render_only_confirmed_settings_after_a_failure(
     assert comparable == []
 
 
+def test_evidence_card_keyboard_focus_and_empty_refresh(
+    env: dict[str, str],
+    qtbot: QtBot,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = _screen(env, qtbot)
+    screen.show()
+    with qtbot.waitActive(screen):
+        screen.activateWindow()
+    widgets.install_focus_tracking(qapp)
+
+    public = screen.public_card.toggle
+    worker = screen.worker_card.toggle
+    for button, title in ((public, "Public sources"), (worker, "Worker evidence")):
+        assert button.accessibleName() == title
+        assert button.isChecked() and button.accessibleDescription() == "Expanded"
+
+    screen.aa_key.setFocus()
+    qtbot.keyClick(screen, Qt.Key.Key_Tab)
+    assert widgets.focus_visible(public)
+    qtbot.keyClick(public, Qt.Key.Key_Space)
+    assert public.accessibleDescription() == "Collapsed"
+    assert _texts(screen.public_card) == ["Public sources"]
+    assert screen.benchmark_summary.isVisible()
+
+    qtbot.keyClick(screen, Qt.Key.Key_Tab)
+    assert widgets.focus_visible(worker)
+    qtbot.keyClick(screen, Qt.Key.Key_Backtab)
+    assert widgets.focus_visible(public)
+
+    refresh = benchmarks.refresh
+    entered, release = threading.Event(), threading.Event()
+
+    def delayed(env: Mapping[str, str]) -> benchmarks.Report:
+        entered.set()
+        assert release.wait(5)
+        return refresh(env)
+
+    monkeypatch.setattr(benchmarks, "refresh", delayed)
+    try:
+        screen.refresh_button.click()
+        qtbot.waitUntil(entered.is_set)
+        qtbot.keyClick(public, Qt.Key.Key_Space)
+        qtbot.keyClick(screen, Qt.Key.Key_Tab)
+        assert widgets.focus_visible(worker)
+        qtbot.keyClick(worker, Qt.Key.Key_Space)
+    finally:
+        release.set()
+
+    qtbot.waitUntil(lambda: not screen._refreshing and not screen._reading)
+    assert "shortlist worker models" in screen.refresh_status.text()
+    assert public.isChecked() and public.accessibleDescription() == "Expanded"
+    assert len(_texts(screen.public_card)) > 1
+    assert not worker.isChecked() and worker.accessibleDescription() == "Collapsed"
+    assert _texts(screen.worker_card) == ["Worker evidence"]
+    assert widgets.focus_visible(worker)
+
+
 def test_benchmarks_show_external_refresh_and_collapse_related_results(
     env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -561,9 +642,25 @@ def test_benchmarks_show_external_refresh_and_collapse_related_results(
     assert updated in _texts(screen)
     assert "Different effort." in _texts(screen)
 
+    screen.worker_card.toggle.click()
+    assert screen.related.isChecked() and not screen.related.isVisibleTo(screen)
+    assert _texts(screen.worker_card) == ["Worker evidence"]
+    assert any("last checked" in text for text in _texts(screen.public_card))
+    screen.public_card.toggle.click()
+    screen.worker_card.toggle.click()
+    assert updated in _texts(screen.worker_card)
+    assert _texts(screen.public_card) == ["Public sources"]
+    screen.worker_card.toggle.click()
+
     benchmarks.cache_path(env).write_text("invalid cache")
     qtbot.waitUntil(lambda: screen.related.isHidden())
-    assert "Could not read saved source statuses." in _texts(screen)
+    assert _texts(screen.public_card) == ["Public sources"]
+    assert _texts(screen.worker_card) == ["Worker evidence"]
+    screen.public_card.toggle.click()
+    assert "Could not read saved source statuses." in _texts(screen.public_card)
+    screen.worker_card.toggle.click()
+    assert "Could not read saved worker evidence." in _texts(screen.worker_card)
+    assert not screen.related.isChecked()
     assert updated not in _texts(screen)
 
 
@@ -628,35 +725,40 @@ def test_masked_key_cancellation_and_effort_matrix(
         screen.aa_key.click()
 
     screen.refresh_button.click()
-    qtbot.waitUntil(lambda: "last checked" in screen.aa_status.text())
+    qtbot.waitUntil(
+        lambda: (
+            screen.aa_matrix.isEnabled() and "last checked" in screen.aa_status.text()
+        )
+    )
     assert calls == ["fixture-key"]
-    assert screen.aa_matrix.isEnabled()
     assert "Artificial Analysis model reference" in _texts(screen)
 
+    opened = False
+
     def matrix(dialog: QDialog) -> int:
-        table = dialog.findChild(QTableWidget)
-        assert table is not None
-
-        def cell(row: int, column: int) -> str:
-            item = table.item(row, column)
-            assert item is not None
-            return item.text()
-
-        assert table.rowCount() == 10
-        assert cell(0, 2) == "low"
-        assert cell(0, 3) == cell(0, 4) == ""
-        assert cell(1, 1) == "Claude Opus 5.5 · Default Fallback"
-        assert cell(1, 2) == "medium (preferred)"
-        assert cell(1, 3) == "55"
-        assert cell(1, 4) == "1.2500"
-        assert cell(5, 0) == "claude:sonnet"
-        assert cell(5, 2) == "low (preferred)"
-        assert cell(5, 3) == cell(5, 4) == ""
+        nonlocal opened
+        opened = True
+        assert isinstance(dialog, EffortMatrixDialog)
+        assert dialog.view.value() == "heatmap"
+        heatmap = dialog.heatmap.model()
+        assert heatmap.rowCount() == 2
+        assert heatmap.index(0, 1).data() == "—"
+        assert heatmap.index(0, 2).data() == "55 (preferred)"
+        assert heatmap.index(1, 0).data() == "claude:sonnet"
+        assert heatmap.index(1, 1).data() == "— (preferred)"
+        dialog.view.buttons()[1].click()
+        details = dialog.details.model()
+        assert details.rowCount() == 10
+        [measured] = dialog.details.findItems("1.2500", Qt.MatchFlag.MatchExactly)
+        row = measured.row()
+        assert details.index(row, 1).data() == "Claude Opus 5.5"
+        assert details.index(row, 3).data() == "Default Fallback"
         return QDialog.DialogCode.Rejected
 
     with monkeypatch.context() as patch:
         patch.setattr(QDialog, "exec", matrix)
         screen.aa_matrix.click()
+    assert opened
     screen.aa_remove.click()
     qtbot.waitUntil(screen.aa_matrix.isHidden)
     assert screen.aa_key.text() == "Add API key"
@@ -703,7 +805,12 @@ def test_explicit_index_only_refresh_retains_due_data_and_ignores_double_click(
         screen.refresh_button.click()
     finally:
         release.set()
-    qtbot.waitUntil(lambda: "fixture Index error" in screen.aa_status.text())
+    qtbot.waitUntil(
+        lambda: (
+            screen.refresh_button.isEnabled()
+            and "fixture Index error" in screen.aa_status.text()
+        )
+    )
     assert "retained" in screen.aa_status.text()
     assert "refresh due" in screen.aa_status.text()
     assert "Kept the saved" in screen.refresh_status.text()
@@ -760,6 +867,22 @@ def test_chart_and_table_render_at_minimum_width_with_zero_and_ties(
         assert screen.rank_status.text() == "Best comparable score 0 · Cutoff 0"
         assert "$0 difference" in _texts(screen)
         assert not any("of reference score" in text for text in _texts(screen))
+
+        chart = screen.chart
+        area = screen.findChild(QScrollArea)
+        assert area is not None
+        area.ensureWidgetVisible(chart)
+        qapp.processEvents()
+        labels = ["GPT-6 Alpha · high", "GPT-6 Alpha · max", "GPT-6 Beta · max"]
+        qtbot.mouseMove(chart, chart._centers[0].toPoint())
+        popup = widgets.tip_popup()
+        qtbot.waitUntil(lambda: popup.isVisible() and popup.owner is chart)
+        assert [block.splitlines()[0] for block in popup.text().split("\n\n")] == labels
+        for (badge, _), setup in zip(chart._badges, labels, strict=True):
+            qtbot.mouseMove(chart, badge.toPoint())
+            assert popup.isVisible()
+            assert popup.text().splitlines()[0] == setup
+            assert "\n\n" not in popup.text()
     finally:
         theme.apply(qapp, previous_mode)
     assert no_refresh == []
@@ -951,6 +1074,12 @@ def test_chart_maps_ticks_and_exact_scores_to_the_same_scale(
     assert [
         call.args[0].y() for call in draw_ellipse.call_args_list if call.args[1] == 3.5
     ] == pytest.approx([expected_y(low), expected_y(best)])
+    assert chart._centers == [
+        call.args[0] for call in draw_ellipse.call_args_list if call.args[1] == 3.5
+    ]
+    assert [center for center, _ in chart._badges] == [
+        call.args[0] for call in draw_ellipse.call_args_list if call.args[1] == 9
+    ]
     assert no_refresh == []
 
 
@@ -968,6 +1097,138 @@ def test_recommendation_badges_separate_three_points_at_the_same_corner(
             for other in badges
         )
         badges.append(badge)
+
+
+def test_chart_hit_groups_subpixel_chains_and_equidistant_targets() -> None:
+    centers = [QPointF(x, 10) for x in (2.8, 2, 2.4, 3.3, 9.3)]
+    # At double scale each link is under half a logical pixel.
+    assert _chart_hit(centers[1], centers, [], 0.5) == (0, 1, 2)
+    assert _chart_hit(QPointF(6.3, 10), centers, [], 0.5) == (3, 4)
+    badge = QPointF(11.3, 10)
+    assert _chart_hit(badge, centers, [(badge, 1)], 0.5) == (1,)
+    assert _chart_hit(centers[4], centers, [(badge, 1)], 0.5) == (4,)
+    assert _chart_hit(QPointF(10.3, 10), centers, [(badge, 1)], 0.5) == (1, 4)
+
+
+def _hover(chart: RecommendationChart, position: QPointF) -> None:
+    QApplication.sendEvent(
+        chart,
+        QMouseEvent(
+            QEvent.Type.MouseMove,
+            position,
+            chart.mapToGlobal(position),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+
+
+def test_chart_hover_delay_switch_escape_and_data(
+    env: dict[str, str], qtbot: QtBot, qapp: QApplication, comparable: list[object]
+) -> None:
+    widgets.install_tooltips(qapp)
+    chart = RecommendationChart()
+    qtbot.addWidget(chart)
+    report = benchmark_recommendations.read(env)
+    first, middle, last = report["points"]
+    first["configuration"] = "<b>fast</b>"
+    first["task_usd"] = first["score"] = 0
+    first["gap"] = 64.8
+    # A gray dot, an unnumbered frontier point, and a numbered recommendation.
+    report["frontier"] = [middle, last]
+    report["recommendations"] = [last]
+    chart.set_report(report)
+    chart.show()
+    qtbot.waitUntil(lambda: bool(chart._centers))
+    a, b, c = chart._centers
+    popup = widgets.tip_popup()
+
+    _hover(chart, b)
+    assert chart._delay.isActive() and chart._delay.interval() == 300
+    assert not popup.isVisible()
+    pending_timer = chart._delay.timerId()
+    _hover(chart, a)
+    assert chart._delay.isActive() and chart._delay.timerId() != pending_timer
+    assert not popup.isVisible()
+    qtbot.waitUntil(popup.isVisible)
+    assert popup.owner is chart
+    assert popup.text().splitlines() == [
+        "GPT-6.2 Sol · low · <b>fast</b>",
+        "Index score: 0",
+        "Gap to best: 64.8 points",
+        "$0 per Index task",
+        "Released 2026-06-01",
+        "Codex · gpt-6.2-sol @ low",
+        "OpenCode · openrouter/openai/gpt-6.2-sol @ low",
+    ]
+    assert popup.label.textFormat() == Qt.TextFormat.PlainText
+    _hover(chart, b)
+    assert "Index score: 61.2" in popup.text() and popup.isVisible()
+    qtbot.keyClick(chart, Qt.Key.Key_Escape)
+    _hover(chart, b + QPointF(1, 0))
+    qtbot.wait(320)
+    assert not popup.isVisible()
+    _hover(chart, c)
+    assert "Index score: 64.8" in popup.text() and popup.isVisible()
+    _hover(chart, QPointF(1, 1))
+    assert not popup.isVisible()
+    _hover(chart, chart._badges[0][0])
+    assert "Index score: 64.8" in popup.text() and popup.isVisible()
+    QApplication.sendEvent(chart, QEvent(QEvent.Type.Leave))
+    _hover(chart, a)
+    assert not popup.isVisible()
+    _hover(chart, QPointF(1, 1))
+    qtbot.wait(320)
+    assert not popup.isVisible()
+
+
+def test_chart_hover_uses_repainted_geometry_and_ends_on_scroll_or_hide(
+    env: dict[str, str], qtbot: QtBot, comparable: list[object]
+) -> None:
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    content = QWidget()
+    layout = QVBoxLayout(content)
+    chart = RecommendationChart()
+    layout.addWidget(chart)
+    layout.addSpacing(400)
+    area.setWidget(content)
+    area.setWidgetResizable(True)
+    report = benchmark_recommendations.read(env)
+    chart.set_report(report)
+    area.resize(400, 320)
+    area.show()
+    qtbot.waitUntil(lambda: bool(chart._centers))
+    old = chart._centers[-1]
+    popup = widgets.tip_popup()
+    _hover(chart, old)
+    qtbot.waitUntil(popup.isVisible)
+    area.resize(600, 320)
+    assert not popup.isVisible()
+    qtbot.waitUntil(lambda: bool(chart._centers) and chart._centers[-1] != old)
+    _hover(chart, old)
+    assert not popup.isVisible()
+    _hover(chart, chart._centers[-1])
+    qtbot.waitUntil(popup.isVisible)
+    bar = area.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    assert not popup.isVisible()
+    bar.setValue(0)
+    _hover(chart, chart._centers[-1])
+    qtbot.waitUntil(popup.isVisible)
+    area.hide()
+    assert not popup.isVisible()
+    area.show()
+    qtbot.waitUntil(lambda: bool(chart._centers))
+    _hover(chart, chart._centers[-1])
+    popup.show_for(area, "Another owner")
+    chart.set_report({**report, "points": [], "recommendations": [], "frontier": []})
+    qtbot.wait(320)
+    assert popup.isVisible() and popup.owner is area
+    popup.hide_for(area)
+    _hover(chart, old)
+    assert not chart._hit
 
 
 def test_benchmarks_navigation_and_keyboard_order(
@@ -1010,12 +1271,18 @@ def test_benchmarks_navigation_and_keyboard_order(
         screen.lead_apps["opencode"],
         screen._lead_rows[2].info,
         screen.one_per_model,
+        screen.chart_info,
         low,
     ]
     for target in steps:
         qtbot.keyClick(window, Qt.Key.Key_Tab)
         assert qapp.focusWidget() is target
         assert widgets.focus_visible(target)
+        if target is screen.chart_info:
+            assert widgets.tip_popup().owner is target
+            assert widgets.tip_popup().isVisible()
+            assert "The cost axis is linear through $0.25" in target.toolTip()
+            assert all("cost axis is linear" not in line for line in _texts(screen))
 
     low_routes = [
         "Codex · gpt-6.2-sol @ low",

@@ -452,6 +452,7 @@ def _chip_width() -> int:
 
 
 COLUMN_NAMES = ("", "", "Status", "Name", "Progress", "Worker", "Effort", "Time", "")
+TYPE_GAP = theme.SPACE[1]
 COLUMN_GAP = 14
 NAME_MIN_WIDTH = 160
 NAME_PREFERRED_WIDTH = NAME_MIN_WIDTH
@@ -495,7 +496,8 @@ class _ColumnWidths:
         """Fit the optional columns and give Name the remaining width."""
         widths = list(self.preferred)
         name_reserve = NAME_PREFERRED_WIDTH - NAME_MIN_WIDTH
-        needed = sum(widths) + COLUMN_GAP * (len(widths) - 2) + name_reserve
+        gaps = TYPE_GAP + COLUMN_GAP * (len(widths) - 2)
+        needed = sum(widths) + gaps + name_reserve
         excess = needed - available_width
         for heading in ("Worker", "Progress", "Effort", "Time"):
             if excess <= 0:
@@ -577,7 +579,7 @@ class _RowColumns(QHBoxLayout):
         self.setContentsMargins(0, 0, 0, 0)
         self.setSpacing(COLUMN_GAP)
         leading = QHBoxLayout()
-        leading.setSpacing(0)
+        leading.setSpacing(TYPE_GAP)
         for cell in self.cells[:2]:
             leading.addWidget(cell, 0, Qt.AlignmentFlag.AlignVCenter)
         self.addLayout(leading)

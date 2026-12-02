@@ -7,7 +7,11 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import (
+    QEvent,
     QFileSystemWatcher,
+    QLineF,
+    QObject,
+    QPoint,
     QPointF,
     QRectF,
     QSize,
@@ -15,20 +19,26 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
 )
-from PySide6.QtGui import QPainter, QPaintEvent, QPen, QTextOption, QWheelEvent
+from PySide6.QtGui import (
+    QHideEvent,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QShowEvent,
+    QTextOption,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QDialog,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
+    QPushButton,
     QScrollArea,
     QSizePolicy,
     QSpacerItem,
-    QTableWidget,
-    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -38,6 +48,9 @@ from shiboken6 import isValid
 from ember import benchmark_recommendations, benchmarks, choices
 from ember.app import icons, theme, widgets
 from ember.app.screens.common import (
+    CARD_MARGIN,
+    INFO_SPACING,
+    SCREEN_SPACING,
     FittingRow,
     TooltipRow,
     align_controls,
@@ -50,11 +63,15 @@ from ember.app.screens.common import (
     sentence,
     titled_card,
 )
-from ember.benchmark_recommendations import RecommendationPoint, RecommendationReport
+from ember.app.screens.effort_matrix import EffortMatrixDialog
+from ember.benchmark_recommendations import (
+    RecommendationPoint,
+    RecommendationReport,
+    RecommendationRoute,
+)
 from ember.benchmark_sources import (
     AA_KEY_URL,
     AA_TERMS_URL,
-    AA_URL,
     SOURCES,
     Observation,
 )
@@ -88,6 +105,47 @@ def _section_title(text: str) -> QLabel:
     heading = _plain_label(text)
     heading.setFont(theme.font("heading"))
     return heading
+
+
+def _draw_disclosure(button: QPushButton) -> None:
+    expanded = button.isChecked()
+    name = "chevron-down" if expanded else "chevron-right"
+    widgets.set_icon(button, icons.icon(name, theme.color("text-secondary"), 16))
+    button.setAccessibleDescription("Expanded" if expanded else "Collapsed")
+
+
+class _EvidenceCard(widgets.Card):
+    """A headed card whose disclosure controls its entire body."""
+
+    def __init__(self, title: str) -> None:
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(CARD_MARGIN, CARD_MARGIN, CARD_MARGIN, CARD_MARGIN)
+        layout.setSpacing(SCREEN_SPACING)
+
+        self.toggle = widgets.button("", size="sm")
+        self.toggle.setFixedSize(theme.CONTROL_SM, theme.CONTROL_SM)
+        self.toggle.setIconSize(QSize(16, 16))
+        self.toggle.setAccessibleName(title)
+        self.toggle.setCheckable(True)
+        header = QHBoxLayout()
+        header.setSpacing(theme.SPACE[1])
+        header.addWidget(self.toggle)
+        header.addWidget(_section_title(title), 1)
+        layout.addLayout(header)
+
+        body = QWidget()
+        self.body_layout = QVBoxLayout(body)
+        self.body_layout.setContentsMargins(0, 0, 0, 0)
+        self.body_layout.setSpacing(layout.spacing())
+        layout.addWidget(body)
+        self.toggle.toggled.connect(body.setVisible)
+        self.toggle.toggled.connect(self._draw_button)
+        self.toggle.setChecked(True)
+        theme.signals.changed.connect(self._draw_button)
+
+    def _draw_button(self) -> None:
+        _draw_disclosure(self.toggle)
 
 
 def _number(value: float) -> str:
@@ -159,6 +217,56 @@ def _badge_position(point: QPointF, plot: QRectF, occupied: list[QPointF]) -> QP
     return point
 
 
+def _chart_hit(
+    position: QPointF,
+    centers: list[QPointF],
+    badges: list[tuple[QPointF, int]],
+    device_pixel: float,
+) -> tuple[int, ...]:
+    """Resolve nearest markers and badges, including connected subpixel markers."""
+    dots = [
+        (distance, index)
+        for index, center in enumerate(centers)
+        if (distance := QLineF(position, center).length()) <= 6
+    ]
+    numbers = [
+        (distance, index)
+        for center, index in badges
+        if (distance := QLineF(position, center).length()) <= 9
+    ]
+    nearest = min((distance for distance, _ in dots + numbers), default=math.inf)
+    group = {i for distance, i in dots if math.isclose(distance, nearest)}
+    pending = list(group)
+    while pending:
+        center = centers[pending.pop()]
+        for i, other in enumerate(centers):
+            if i not in group and QLineF(center, other).length() < device_pixel:
+                group.add(i)
+                pending.append(i)
+    group.update(i for distance, i in numbers if math.isclose(distance, nearest))
+    return tuple(sorted(group))
+
+
+def _route_line(route: RecommendationRoute) -> str:
+    app = engine_name(route["app"])
+    alias = " (family selector)" if route["is_alias"] else ""
+    return f"{app} · {route['model_id']} @ {route['effort']}{alias}"
+
+
+def _point_details(point: RecommendationPoint) -> str:
+    setup = (point["model"], point["effort"], point["configuration"])
+    lines = [
+        " · ".join(part for part in setup if part),
+        f"Index score: {_number(point['score'])}",
+        f"Gap to best: {_number(point['gap'])} points",
+        f"${_number(point['task_usd'])} per Index task",
+    ]
+    if point["release_date"]:
+        lines.append(f"Released {point['release_date']}")
+    lines.extend(_route_line(route) for route in point["routes"])
+    return "\n".join(lines)
+
+
 class RecommendationChart(QWidget):
     """Plot the shared report's costs, scores, frontier, and recommendations."""
 
@@ -167,11 +275,23 @@ class RecommendationChart(QWidget):
         super().__init__()
         self.setMinimumHeight(252)
         self.setAccessibleName("Intelligence Index score by USD per Index task")
+        self.setMouseTracking(True)
         self.report: RecommendationReport | None = None
+        self._centers: list[QPointF] = []
+        self._badges: list[tuple[QPointF, int]] = []
+        self._hit: tuple[int, ...] = ()
+        self._anchor = QPoint()
+        self._immediate = False
+        self._delay = QTimer(self)
+        self._delay.setSingleShot(True)
+        self._delay.setTimerType(Qt.TimerType.PreciseTimer)
+        self._delay.setInterval(300)
+        self._delay.timeout.connect(self._show_details)
         theme.signals.changed.connect(self.update)
 
     def set_report(self, report: RecommendationReport) -> None:
         """Show the exact scope and recommendation order in the report."""
+        self._clear_geometry()
         self.report = report
         description = (
             "The chart numbers match the recommendations below."
@@ -180,6 +300,74 @@ class RecommendationChart(QWidget):
         )
         self.setAccessibleDescription(f"{_COST_SCALE_NOTE} {description}")
         self.update()
+
+    def _clear_hit(self) -> None:
+        self._delay.stop()
+        if self._hit:
+            self._hit = ()
+            widgets.tip_popup().hide_for(self)
+
+    def _clear_geometry(self) -> None:
+        self._clear_hit()
+        self._centers.clear()
+        self._badges.clear()
+
+    def _show_details(self) -> None:
+        if self.report is not None and self._hit:
+            points = self.report["points"]
+            text = "\n\n".join(_point_details(points[i]) for i in self._hit)
+            widgets.tip_popup().show_for(self, text, anchor=self._anchor)
+            self._immediate = True
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: D102
+        self._anchor = event.position().toPoint()
+        hit = _chart_hit(
+            event.position(), self._centers, self._badges, 1 / self.devicePixelRatioF()
+        )
+        if hit == self._hit:
+            return
+        if not hit:
+            self._clear_hit()
+            return
+        self._hit = hit
+        if self._immediate:
+            self._show_details()
+        else:
+            self._delay.start()
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: D102
+        self._immediate = False
+        self._clear_hit()
+        super().leaveEvent(event)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: D102
+        # Scrolling moves the scroll area's content ancestor, not the chart.
+        parent = self.parentWidget()
+        while parent is not None:
+            parent.installEventFilter(self)
+            parent = parent.parentWidget()
+        super().showEvent(event)
+
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: D102
+        self._immediate = False
+        self._clear_geometry()
+        parent = self.parentWidget()
+        while parent is not None:
+            parent.removeEventFilter(self)
+            parent = parent.parentWidget()
+        super().hideEvent(event)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: D102
+        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+            self._clear_hit()
+        return super().eventFilter(watched, event)
+
+    def event(self, event: QEvent) -> bool:  # noqa: D102
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.DevicePixelRatioChange):
+            self._clear_geometry()
+        elif event.type() == QEvent.Type.Move:
+            self._clear_hit()
+        return super().event(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: ARG002, N802
         """Draw the plot with the current theme."""
@@ -204,6 +392,7 @@ class RecommendationChart(QWidget):
                 0, height + gutter, 0, -2 * height - gutter
             )
             if plot.height() <= 20:
+                self._clear_geometry()
                 return
 
             ticks = _score_ticks(low, high, plot.height(), metrics.lineSpacing())
@@ -215,6 +404,7 @@ class RecommendationChart(QWidget):
             right = max(gutter, min(tick_half_width, self.width() / 8))
             plot.adjust(left, 0, -right, 0)
             if plot.width() <= 20:
+                self._clear_geometry()
                 return
 
             def x(cost: float) -> float:
@@ -288,17 +478,21 @@ class RecommendationChart(QWidget):
                 painter.drawLine(start, end)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.color("text-muted"))
-            for point in report["points"]:
-                painter.drawEllipse(position(point), 3.5, 3.5)
+            centers = [position(point) for point in report["points"]]
+            for center in centers:
+                painter.drawEllipse(center, 3.5, 3.5)
             painter.setBrush(accent)
             for point in frontier:
                 painter.drawEllipse(point, 4, 4)
 
             badges: list[QPointF] = []
+            badge_targets: list[tuple[QPointF, int]] = []
             for index, point in enumerate(report["recommendations"], 1):
-                anchor = position(point)
+                point_index = report["points"].index(point)
+                anchor = centers[point_index]
                 badge = _badge_position(anchor, plot, badges)
                 badges.append(badge)
+                badge_targets.append((badge, point_index))
                 painter.setPen(accent)
                 painter.drawLine(anchor, badge)
                 painter.setPen(Qt.PenStyle.NoPen)
@@ -309,6 +503,10 @@ class RecommendationChart(QWidget):
                     Qt.AlignmentFlag.AlignCenter,
                     str(index),
                 )
+            if centers != self._centers or badge_targets != self._badges:
+                self._clear_hit()
+                self._centers = centers
+                self._badges = badge_targets
         finally:
             painter.end()
 
@@ -346,12 +544,7 @@ class _RouteDetails(QTextEdit):
         self.setFixedHeight(self.fontMetrics().height())
         self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
 
-        lines = []
-        for route in point["routes"]:
-            alias = " (family selector)" if route["is_alias"] else ""
-            app = engine_name(route["app"])
-            lines.append(f"{app} · {route['model_id']} @ {route['effort']}{alias}")
-        self.setPlainText("\n".join(lines))
+        self.setPlainText("\n".join(_route_line(route) for route in point["routes"]))
 
         measured = (
             point["model"],
@@ -380,10 +573,7 @@ class _RouteDetails(QTextEdit):
         self._draw_button()
 
     def _draw_button(self) -> None:
-        expanded = self.button.isChecked()
-        name = "chevron-down" if expanded else "chevron-right"
-        self.button.setIcon(icons.icon(name, theme.color("text-secondary"), 16))
-        self.button.setAccessibleDescription("Expanded" if expanded else "Collapsed")
+        _draw_disclosure(self.button)
 
     def _apply_theme(self) -> None:
         self._draw_button()
@@ -434,6 +624,8 @@ def _fill_table(
         routes = _RouteDetails(point)
         route_rows[pair] = routes
         layout.addWidget(routes.button, row, 0, 2, 1, Qt.AlignmentFlag.AlignTop)
+        # Make every button ready for Tab before the restored focus takes effect.
+        routes.button.show()
 
         release = _plain_label(f"{index}. {point['model']}")
         release.setFont(theme.font("label"))
@@ -558,13 +750,14 @@ class BenchmarksScreen(QWidget):
 
         layout.addWidget(self._lead_card())
         layout.addWidget(self._analysis_card())
-        public_card, public_layout = titled_card("Public sources")
+        self.public_card = _EvidenceCard("Public sources")
         self.public_status = _plain_label("Reading saved source statuses…", "secondary")
-        public_layout.addWidget(self.public_status)
+        self.public_card.body_layout.addWidget(self.public_status)
         self.public_sources_body = QVBoxLayout()
-        public_layout.addLayout(self.public_sources_body)
-        layout.addWidget(public_card)
-        layout.addWidget(self._worker_card())
+        self.public_card.body_layout.addLayout(self.public_sources_body)
+        layout.addWidget(self.public_card)
+        self.worker_card = self._worker_card()
+        layout.addWidget(self.worker_card)
         layout.addStretch(1)
 
         align_controls(self._lead_rows)
@@ -585,10 +778,19 @@ class BenchmarksScreen(QWidget):
                 order.extend(self.lead_apps.values())
             else:
                 order.append(row.control)
-        order.append(self.open_engines)
+        order.extend((self.open_engines, self.chart_info))
         for routes in self._route_rows.values():
             order.extend((routes.button, routes))
-        order.extend((self.aa_key, self.aa_remove, self.aa_matrix, self.related))
+        order.extend(
+            (
+                self.aa_key,
+                self.aa_remove,
+                self.aa_matrix,
+                self.public_card.toggle,
+                self.worker_card.toggle,
+                self.related,
+            )
+        )
         chain_tab_order(order)
 
     def _lead_card(self) -> QWidget:
@@ -657,14 +859,19 @@ class BenchmarksScreen(QWidget):
         result.setContentsMargins(0, 0, 0, 0)
         result.setSpacing(theme.SPACE[2])
         self.chart = RecommendationChart()
-        result.addWidget(self.chart)
-        result.addWidget(
-            _plain_label(
-                f"{_COST_SCALE_NOTE} The line connects the cost and score frontier. "
-                "Shading shows scores at or above the cutoff.",
-                "secondary",
-            )
+        title = "Score and cost"
+        self.chart_info = widgets.InfoTip(
+            title,
+            f"{_COST_SCALE_NOTE} The line connects the cost and score frontier. "
+            "Shading shows scores at or above the cutoff.",
         )
+        heading = QHBoxLayout()
+        heading.setSpacing(INFO_SPACING)
+        heading.addWidget(_plain_label(title, "secondary"))
+        heading.addWidget(self.chart_info)
+        heading.addStretch(1)
+        result.addLayout(heading)
+        result.addWidget(self.chart)
         self.recommendation_table = QGridLayout()
         self.recommendation_table.setHorizontalSpacing(theme.SPACE[3])
         self.recommendation_table.setVerticalSpacing(theme.SPACE[0])
@@ -697,8 +904,9 @@ class BenchmarksScreen(QWidget):
         layout.addWidget(actions)
         return card
 
-    def _worker_card(self) -> QWidget:
-        card, layout = titled_card("Worker evidence")
+    def _worker_card(self) -> _EvidenceCard:
+        card = _EvidenceCard("Worker evidence")
+        layout = card.body_layout
         self.benchmark_summary = _plain_label(
             "Reading saved worker evidence…", "secondary"
         )
@@ -915,8 +1123,6 @@ class BenchmarksScreen(QWidget):
         target: QWidget = self.margin
         if rows:
             target = self._route_rows.get(key, rows[min(index, len(rows) - 1)]).button
-            # A new layout child must be shown before it can take focus.
-            target.show()
         target.setFocus(Qt.FocusReason.OtherFocusReason)
 
         def reveal() -> None:
@@ -1082,14 +1288,10 @@ class BenchmarksScreen(QWidget):
 
     def _toggle_related(self, shown: bool) -> None:
         self._related_results.setVisible(shown)
-        self.related.setAccessibleDescription("Expanded" if shown else "Collapsed")
         self._draw_related_icon()
 
     def _draw_related_icon(self) -> None:
-        name = "chevron-down" if self.related.isChecked() else "chevron-right"
-        widgets.set_icon(
-            self.related, icons.icon(name, theme.color("text-secondary"), 16)
-        )
+        _draw_disclosure(self.related)
 
     def _update_actions(self) -> None:
         available = not (self._refreshing or self._saving_key)
@@ -1205,82 +1407,8 @@ class BenchmarksScreen(QWidget):
 
     def _show_aa_matrix(self) -> None:
         report = self._worker_report
-        if report is None:
+        if report is None or not self.aa_matrix.isEnabled():
             return
-        shortlist = report["workers"] | report["other_shortlisted_workers"]
-        references = [
-            (name, worker["effort"], reference)
-            for name, worker in shortlist.items()
-            if (reference := worker.get("model_reference")) is not None
-        ]
-        if not references:
-            return
-        source = report["sources"][references[0][2]["source"]]
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Artificial Analysis effort matrix")
-        dialog.resize(830, 550)
-        layout = QVBoxLayout(dialog)
-        margin = theme.SPACE[5]
-        layout.setContentsMargins(margin, margin, margin, margin)
-        subtitle = label(
-            f'<a href="{AA_URL}">Artificial Analysis Intelligence Index</a>'
-            f" · Edition {source['edition']}"
-        )
-        subtitle.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
-        subtitle.setOpenExternalLinks(True)
-        layout.addWidget(subtitle)
-        layout.addWidget(
-            label(
-                "Model-level references. Unavailable results are blank. "
-                "Fixed Team choices use the preferred effort. Automatic choices "
-                "use models in the Routing pool.",
-                "secondary",
-            )
-        )
-        if any(not ref["effort_catalog_available"] for _, _, ref in references):
-            layout.addWidget(
-                label("Some effort lists are missing. Refresh model lists in Engines.")
-            )
-        headings = (
-            "Shortlisted model",
-            "Tested release",
-            "Effort",
-            "Index score",
-            "USD / task",
-        )
-        table = QTableWidget(0, len(headings))
-        table.setAccessibleName("Model references by release and effort")
-        table.setHorizontalHeaderLabels(headings)
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.verticalHeader().hide()
-        header = table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for name, preferred, reference in references:
-            for effort, observation in (reference["efforts"] or {"": None}).items():
-                metrics = {} if observation is None else observation["metrics"]
-                score = metrics.get("intelligence_index")
-                cost = metrics.get("task_usd")
-                release = reference["model"] or ""
-                if observation and (configuration := observation.get("configuration")):
-                    release += f" · {configuration}"
-                cells = (
-                    name,
-                    release,
-                    f"{effort} (preferred)" if effort == preferred else effort,
-                    "" if score is None else f"{score:g}",
-                    "" if cost is None else f"{cost:.4f}",
-                )
-                index = table.rowCount()
-                table.insertRow(index)
-                for column, text in enumerate(cells):
-                    item = QTableWidgetItem(text)
-                    item.setToolTip(text)
-                    table.setItem(index, column, item)
-        layout.addWidget(table)
-        close = widgets.button("Close", "secondary")
-        close.clicked.connect(dialog.accept)
-        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        dialog = EffortMatrixDialog(report, self)
         dialog.exec()
         dialog.deleteLater()

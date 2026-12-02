@@ -2242,13 +2242,15 @@ def test_show_all_is_hidden_when_the_preview_holds_everything(
     assert screen.finished_rows_layout.count() == 2
 
 
+@pytest.mark.parametrize("mode", theme.MODES)
 def test_rows_line_up_in_fixed_columns(
     env: dict[str, str],
     context: AppContext,
     qtbot: QtBot,
     qapp: QApplication,
+    mode: str,
 ) -> None:
-    theme.apply(qapp, "light")
+    theme.apply(qapp, mode)
     flow = make_flow(env, status="done", ended_at=1_800_000_900)
     flow["tasks"][0]["writer_run"] = DONE_A
     flow_record.save(flow, env)
@@ -2299,7 +2301,8 @@ def test_rows_line_up_in_fixed_columns(
                 continue
             assert len(set(positions)) == len(set(widths)) == 1, heading
             if previous_right is not None:
-                assert positions[0] - previous_right == (0 if index == 1 else 14)
+                gap = theme.SPACE[1] if index == 1 else 14
+                assert positions[0] - previous_right == gap
             previous_right = positions[0] + widths[0]
         assert previous_right == table.mapTo(screen, QPoint(table.width(), 0)).x()
         assert scroll.horizontalScrollBar().maximum() == 0
@@ -2326,7 +2329,10 @@ def test_rows_line_up_in_fixed_columns(
 
     caption = QFontMetrics(theme.font("caption"))
     assert run.expand_button.width() == run.expand_button.height() == theme.CONTROL_SM
-    assert run.columns.cells[1].width() == caption.horizontalAdvance("Panel")
+    assert run.columns.cells[1].width() == max(
+        overview.TYPE_ICON_SIZE,
+        *(caption.horizontalAdvance(kind) for kind in ("Run", "Flow", "Panel")),
+    )
     assert run.columns.cells[2].width() == overview._chip_width()
     assert run.columns.cells[-1].width() == run.open_button.sizeHint().width()
     assert all(row.columns.cells[-1].width() == run.open_button.width() for row in rows)
@@ -2366,10 +2372,14 @@ def test_rows_line_up_in_fixed_columns(
     screen.resize(900, 900)
     qtbot.waitUntil(lambda: table.width() < wide_table_width)
     window_padding = screen.width() - table.width()
-    full_columns = sum(screen.column_widths.minimum) + 7 * 14
+    gaps = theme.SPACE[1] + 7 * 14
+    full_columns = sum(screen.column_widths.minimum) + gaps
     available = full_columns
     hidden: tuple[str, ...] = ()
     for heading in ("Effort", "Worker", "Progress"):
+        screen.resize(window_padding + available, 900)
+        qtbot.waitUntil(lambda hidden=hidden: check_columns(hidden))
+        assert run.title_label.width() == 160
         screen.resize(window_padding + available - 1, 900)
         hidden += (heading,)
         qtbot.waitUntil(lambda hidden=hidden: check_columns(hidden))
@@ -2395,10 +2405,9 @@ def test_rows_line_up_in_fixed_columns(
         extra = 5 if column == "Time" else 0
         assert label.width() == caption.horizontalAdvance(column) + extra
 
-    full_preferred = sum(screen.column_widths.preferred) + 7 * 14
-    screen.resize(window_padding + full_preferred + 5, 900)
-    qtbot.waitUntil(lambda: check_columns(()))
-    assert run.title_label.width() == 165
+    full_preferred = sum(screen.column_widths.preferred) + gaps
+    assert screen.column_widths.fit(full_preferred) == screen.column_widths.preferred
+    assert screen.column_widths.fit(full_preferred + 5)[expected.index("Name")] == 165
 
     screen.resize(1100, 900)
     qtbot.waitUntil(lambda: check_columns(()))
@@ -2472,13 +2481,16 @@ def test_default_window_leaves_room_for_names_and_uses_card_background(
     ):
         assert row.title_label.width() >= 160
         assert not isinstance(table, QScrollArea)
-        gap = sum(cell.width() for cell in row.columns.cells[:2]) + 8
+        gap = row.expand_button.width() + theme.SPACE[1] // 2
         point = table.mapTo(card, QPoint(gap, 5))
         image = card.grab().toImage()
         assert image.pixelColor(point * image.devicePixelRatio()) == theme.color(
             "bg-card"
         )
     live = screen.live_rows[LIVE_A]
+    fitted = screen.column_widths.fit(screen.live_table.width())
+    effort_width = fitted[overview.COLUMN_NAMES.index("Effort")]
+    assert live.effort_label.isVisible() == (effort_width > 0)
     for effort in (
         "minimal",
         "low",
@@ -2490,9 +2502,15 @@ def test_default_window_leaves_room_for_names_and_uses_card_background(
         "mixed",
     ):
         live.effort_label.setText(effort)
-        assert live.effort_label.display_text() == effort
+        expected_text = live.effort_label.fontMetrics().elidedText(
+            effort, Qt.TextElideMode.ElideRight, effort_width
+        )
+        assert live.effort_label.display_text() == expected_text
     live.update_elapsed(1_800_000_000 + 5432)
-    assert live.time_label.display_text() == "1 h 30 min"
+    time_width = fitted[overview.COLUMN_NAMES.index("Time")]
+    assert live.time_label.display_text() == live.time_label.fontMetrics().elidedText(
+        "1 h 30 min", Qt.TextElideMode.ElideRight, time_width
+    )
     assert live.open_button.width() == live.open_button.sizeHint().width()
     assert live.open_button.isVisible()
 
@@ -2512,7 +2530,23 @@ def test_default_window_leaves_room_for_names_and_uses_card_background(
         ):
             assert image.pixelColor(corner) == theme.color("bg-card")
         assert image.pixelColor(image.width() // 2, 0) != theme.color("bg-card")
-        expand.click()
+        if not expanded:
+            expand.click()
+
+    window.resize(640, 480)
+    assert (window.width(), window.height()) == (640, 480)
+
+    def check_compact_row() -> None:
+        assert live.body.isVisible()
+        assert live.type_label.mapTo(live, QPoint()).x() == (
+            expand.x() + expand.width() + theme.SPACE[1]
+        )
+        right_edge = live.open_button.mapTo(
+            screen.live_table, live.open_button.rect().topRight()
+        )
+        assert right_edge.x() < screen.live_table.width()
+
+    qtbot.waitUntil(check_compact_row)
 
 
 def test_nested_runs_are_oldest_first(

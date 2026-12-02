@@ -5255,7 +5255,8 @@ clicking it shows the tooltip under it, in Ember's own window with 6-pixel
 rounded corners; it hides when the pointer leaves an unfocused icon, focus
 moves on, or Escape is pressed. The collapsed sidebar's rows, mark and
 restart button, and the hide and show sidebar buttons, also use Ember's
-tooltip window on hover or keyboard focus. Other controls, cut-off text,
+tooltip window on hover or keyboard focus. Benchmarks uses the same window
+for chart-point details. Other controls, cut-off text,
 model names, file buttons and picker items do not open tooltips. Qt's own
 tooltip window is never used. The tray icon's tooltip is drawn by the desktop.
 
@@ -5444,9 +5445,9 @@ screen height.
 Both cards align the same columns for runs, flows, panels and child runs.
 Each table has a 1-pixel divider beneath its column headings in the card
 border colour. The divider spans the table and appears with the headings.
-The chevron and type columns sit together. The other columns are 14 pixels
-apart. Expand, Type, Status and Button are sized to the chevron button,
-the widest type label, the widest status chip and the Terminal button.
+The chevron and type columns are 8 pixels apart. The other columns are
+14 pixels apart. Expand, Type, Status and Button are sized to the chevron
+button, the widest type label, the widest status chip and the Terminal button.
 The chevron is a round secondary button, 32 pixels wide and high. Name takes
 the remaining space. The table reserves 160 pixels for Name while Worker,
 Progress, Effort and Time shrink in that order to their heading widths. If
@@ -5865,10 +5866,16 @@ The chart plots benchmark USD per Index task horizontally and Intelligence
 Index score vertically, with evenly spaced whole-point ticks. The cost
 axis is linear through $0.25 and logarithmic above it, with whole-dollar
 ticks. The chart connects the Pareto frontier and shades the range at or
-above the cutoff. Numbers on recommended points match the table, which
-includes the measured pair, score, gap and cost. Each recommendation's
-app and provider routes are collapsed initially and can be expanded
-independently.
+above the cutoff. The info icon beside **Score and cost** explains these
+features. Hovering a point shows its tested model, effort, configuration,
+score, gap to best, cost, release date and app routes when known. The first
+popup takes 300 ms; moving between points in the chart adds no delay.
+Empty space hides the popup; leaving the chart resets the delay. Points
+painted in the same place share a popup. Escape dismisses it.
+
+Numbers on recommended points match the table, which includes the measured
+pair, score, gap and cost. Each recommendation's app and provider routes
+are collapsed initially and can be expanded independently.
 The **Highest score** reference below the chart names the best-scoring pair
 in the selected apps and shows its score and cost, even when it is outside
 the recommendations. When pairs tie for best, the cheapest is the
@@ -5879,14 +5886,28 @@ score percentage.
 
 The page also shows the benchmark sources, the last successful check, and
 whether a refresh is due or saved data was retained. Refresh explicitly
-checks the sources. Add API key opens a masked field for an Artificial
-Analysis free API key. View effort matrix shows the Index score and USD
-per task for shortlisted models by release and advertised effort; missing
-measurements are blank and the saved Engines effort is marked Preferred.
+checks the sources. **Public sources** and **Worker evidence** start
+expanded and can be collapsed independently. Each keeps its state across
+refreshes. Worker evidence shows **Exact matches** first and keeps
+**Related results** collapsed initially. It identifies the tested model,
+effort and harness when known. The Artificial Analysis **Model reference**
+is shown separately.
 
-Worker evidence shows **Exact matches** first and keeps **Related results**
-collapsed initially. It identifies the tested model, effort, and harness
-when known. The Artificial Analysis **Model reference** is shown separately.
+**Add API key** opens a masked field for an Artificial Analysis free API
+key. **View effort matrix** opens a heatmap with one row per shortlisted
+model in each app and one column per advertised effort. **Index score**
+starts selected; **USD per Index task** switches to cost. Stronger shading
+means a higher score or a lower cost. Each scale uses all the measurements
+in the dialog and stays fixed across filters. Missing values show `—`, and
+the saved Engines effort is marked preferred.
+
+Search by app, model selector or tested release, choose an app, or limit
+the view to the Routing pool. **More filters** adds minimum score and
+maximum cost; a measurement must meet both active limits. The heatmap
+omits models with no qualifying effort and leaves excluded values unshaded
+in the remaining rows. **Table** shows only the qualifying rows, including
+the tested release and configuration, with numeric sorting for score and
+cost. Both views show a result count and share **Clear filters**.
 
 ### Files
 
