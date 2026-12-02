@@ -444,6 +444,11 @@ def _add_panel(parser: argparse.ArgumentParser) -> None:
         "--dir", metavar="DIR", help="a checkout folder (default: current folder)"
     )
     parser.add_argument(
+        "--question-only",
+        action="store_true",
+        help="use Ember's empty checkout instead of a repository",
+    )
+    parser.add_argument(
         "--member",
         action="append",
         default=[],
@@ -487,7 +492,8 @@ def _add_panel(parser: argparse.ArgumentParser) -> None:
         "--retry",
         nargs=2,
         metavar=("PANEL", "MEMBER"),
-        help="ask a failed or not-started member again",
+        help="retry one member by number, or use 'unstarted' to retry only "
+        "members that never started",
     )
     parser.add_argument(
         "--close", metavar="PANEL", help="close every open member run without force"

@@ -263,6 +263,23 @@ def test_dry_run(
     assert git(repo, "branch", "--list", env=env) == before
 
 
+def test_codex_role_trust_is_checked_before_start_or_preview(
+    tmp_path: Path, env: dict[str, str], plan_file: Path, repo: Path
+) -> None:
+    before = git(repo, "branch", "--list", env=env)
+    (Path(env["HOME"]) / ".codex" / "config.toml").unlink()
+    for mode in ("--start", "--dry-run"):
+        code, out, err = invoke(env, "--plan", str(plan_file), mode)
+        assert code == 69 and not out, err
+        assert (
+            f"Codex does not trust {repo}" in err and "(flow writer, reviewer)" in err
+        )
+        assert f"owner: run codex in {repo} once" in err
+    assert not tmux_log(tmp_path)
+    assert not paths.runs_dir(env).exists()
+    assert git(repo, "branch", "--list", env=env) == before
+
+
 @pytest.mark.parametrize(
     "default", [None, [], [["pytest", "tests/a b.py"], ["printf", "%s", "a\nb"]]]
 )

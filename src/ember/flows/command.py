@@ -26,7 +26,13 @@ from ember.flows import lock, plan, record, verdict
 from ember.gapcheck import policy, previous
 from ember.runs import exits
 from ember.runs import record as run_record
-from ember.runs.core import STALL_MINUTES, Core, WorkerSelection, _preparation_signals
+from ember.runs.core import (
+    STALL_MINUTES,
+    Core,
+    RunError,
+    WorkerSelection,
+    _preparation_signals,
+)
 
 NOT_MERGED = 82
 POLL_SECONDS = 1.0
@@ -375,6 +381,19 @@ def _prepare(
         )
         for role in plan.ROLES
     ]
+    codex_roles = [
+        role
+        for role, worker in zip(plan.ROLES, workers, strict=True)
+        if worker.engine == "codex"
+    ]
+    if codex_roles:
+        try:
+            core.check_codex_trust(core.repository_common(top).parent)
+        except RunError as error:
+            line = exits.line(error.code, error.variant, **error.context)
+            raise CommandError(
+                error.code, f"{error} (flow {', '.join(codex_roles)})", line or ""
+            ) from error
     return document, top, main, base, workers[0], workers[1], settings
 
 

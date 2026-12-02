@@ -40,7 +40,19 @@ IDLE_STATES = (IDLE, BUSY, UNKNOWN)
 
 
 class DriverError(RuntimeError):
-    """The engine cannot be started or read; the core exits 71 with the reason."""
+    """The engine cannot be started or read."""
+
+
+class ProjectTrustError(DriverError):
+    """Codex's configuration does not trust the repository."""
+
+    def __init__(self, root: Path) -> None:
+        """Keep the exact folder whose trust the owner can grant."""
+        super().__init__(
+            f"Codex does not trust {root}; the owner trusts it by running "
+            "codex there once and choosing to trust the folder"
+        )
+        self.root = root
 
 
 class DriverMissingError(LookupError):

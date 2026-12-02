@@ -57,6 +57,7 @@ from ember.engines import (
     DriverError,
     IdleState,
     LaunchSpec,
+    ProjectTrustError,
     ProviderWait,
     TurnOutcome,
     models,
@@ -862,7 +863,7 @@ class CodexDriver(Driver):
             raise DriverError(f"cannot run git in {run.worktree}: {error}") from error
         if result.returncode:
             raise DriverError(f"not a git repository: {run.worktree}")
-        return Path(result.stdout.strip()).parent
+        return Path(result.stdout.strip()).resolve().parent
 
     def trusted(self, folder: Path, env: Mapping[str, str]) -> bool:
         """Return whether Codex's configuration trusts a folder.
@@ -904,10 +905,7 @@ class CodexDriver(Driver):
             worktree is not None and self.trusted(worktree, env)
         ):
             return
-        raise DriverError(
-            f"Codex does not trust {root}; the owner trusts it by running "
-            "codex there once and choosing to trust the folder"
-        )
+        raise ProjectTrustError(root)
 
     def command(self, run: Run, first_message: str) -> LaunchSpec:
         """Return the Codex command, with the first message to paste.
