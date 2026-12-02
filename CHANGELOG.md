@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.39.2](https://github.com/rearwindowvertigo/ember/compare/v0.39.1...v0.39.2) (2026-12-02)
+
+
+### Fixed
+
+* **deps:** distinguish newer upstream bundled libraries ([7897092](https://github.com/rearwindowvertigo/ember/commit/78970927afc20d97b2614e10e186df018980add8))
+
 ## [0.39.1](https://github.com/rearwindowvertigo/ember/compare/v0.39.0...v0.39.1) (2026-12-02)
 
 
