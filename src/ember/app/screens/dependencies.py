@@ -39,13 +39,20 @@ GROUP_TITLES = (
 )
 """Each group's key and heading, in screen order."""
 
-STATUS_ORDER = (deps.UPDATE_AVAILABLE, deps.MISSING, deps.CHECK_FAILED, deps.CURRENT)
+STATUS_ORDER = (
+    deps.UPDATE_AVAILABLE,
+    deps.MISSING,
+    deps.CHECK_FAILED,
+    deps.NEWER_UPSTREAM,
+    deps.CURRENT,
+)
 """The order of tiles within a group, before their labels."""
 
 BADGES = {
     deps.UPDATE_AVAILABLE: ("Update", "info"),
     deps.MISSING: ("Missing", "warning"),
     deps.CHECK_FAILED: ("Check failed", "danger"),
+    deps.NEWER_UPSTREAM: ("Newer upstream", "neutral"),
     deps.CURRENT: ("Current", "success"),
 }
 """Each status's badge word and tone."""
@@ -87,7 +94,11 @@ def subtitle(report: deps.DepsReport, now: float | None = None) -> str:
         if count
     ]
     if not parts:
-        summary = "Everything is current."
+        summary = (
+            "No updates to apply."
+            if deps.NEWER_UPSTREAM in statuses
+            else "Everything is current."
+        )
     elif len(parts) == 1:
         summary = f"{parts[0]}."
     else:
@@ -119,7 +130,7 @@ def ordered(
     Returns:
         `(group key, heading, components)` for each group that has a
         component; within a group, by status (update available, missing,
-        check failed, current), then by label.
+        check failed, newer upstream, current), then by label.
     """
     result = []
     for key, title in GROUP_TITLES:
@@ -146,14 +157,16 @@ def versions_line(item: deps.Component) -> str:
     Returns:
         "Installed <v> · Newest <v>", with "Not read" for a version that was
         not read; a missing component shows only its newest version, when
-        one was read. A skill shows its link state.
+        one was read. A bundled library's newer release is labeled "Upstream".
+        A skill shows its link state.
     """
     if item.installed_kind == "skill":
         return item.link_state or NOT_READ
     newest = item.newest or NOT_READ
     if item.status == deps.MISSING:
         return "" if item.newest is None else f"Newest {newest}"
-    return f"Installed {item.installed or NOT_READ} · Newest {newest}"
+    newest_label = "Upstream" if item.status == deps.NEWER_UPSTREAM else "Newest"
+    return f"Installed {item.installed or NOT_READ} · {newest_label} {newest}"
 
 
 class DependencyTile(widgets.Card):

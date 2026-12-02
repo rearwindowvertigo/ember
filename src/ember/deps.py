@@ -3,7 +3,7 @@
 The components are listed in `ember/data/components.toml`. For each one Ember
 reads the installed version on this machine and the newest version its source
 offers, compares them and gives one status: `missing`, `check failed`,
-`update available` or `current`, the first that applies.
+`newer upstream`, `update available` or `current`, the first that applies.
 
 Every command runs with `LC_ALL=C`, standard input from `/dev/null` and a
 deadline of `TIMEOUT` seconds, in its own process group, which is killed whole
@@ -60,9 +60,10 @@ PYPI_URL = "https://pypi.org/pypi/{package}/json"
 
 MISSING = "missing"
 CHECK_FAILED = "check failed"
+NEWER_UPSTREAM = "newer upstream"
 UPDATE_AVAILABLE = "update available"
 CURRENT = "current"
-STATUSES = (MISSING, CHECK_FAILED, UPDATE_AVAILABLE, CURRENT)
+STATUSES = (MISSING, CHECK_FAILED, NEWER_UPSTREAM, UPDATE_AVAILABLE, CURRENT)
 """Every component status, in the order they are decided."""
 
 GROUPS = ("apps", "system", "libraries")
@@ -265,7 +266,7 @@ class DepsReport:
         """Return how many components need the owner.
 
         Returns:
-            Non-current skills and other components that are missing or outdated.
+            Non-current skills, missing components and available updates.
         """
         return sum(
             item.status != CURRENT
@@ -1166,6 +1167,8 @@ def _row(
     elif state == UPDATE_AVAILABLE:
         command, kind = spec.update, "update"
         note = spec.update_note
+    elif state == NEWER_UPSTREAM:
+        note = spec.update_note
     elif state == MISSING:
         command, kind = spec.install, "install"
         note = spec.install_note
@@ -1256,7 +1259,12 @@ def _evaluate_versions(
             errors.append(f"comparison: {error}")
         else:
             if older:
-                row = _row(spec, UPDATE_AVAILABLE, installed, newest, None)
+                state = (
+                    NEWER_UPSTREAM
+                    if spec.group == "libraries" and not (spec.update or spec.updater)
+                    else UPDATE_AVAILABLE
+                )
+                row = _row(spec, state, installed, newest, None)
                 return _Outcome(row, found, reported)
             # A source can report an older release than the installed one,
             # such as apt lists read before a newer package was installed.

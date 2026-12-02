@@ -177,5 +177,5 @@ label = "PySide6"
 group = "libraries"
 installed = { kind = "python", package = "PySide6-Essentials" }
 newest = { kind = "pypi", package = "PySide6-Essentials" }
-update_note = "Updates with the next Ember release."
+update_note = "Bundled with Ember. Upgrades come through Ember releases."
 install_note = "Reinstall Ember."

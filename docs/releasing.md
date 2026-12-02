@@ -84,6 +84,10 @@ plan with `ember.flows.plan`; it has no canned dry-run fixture.
 
 ## The `.deb` package
 
+- Review the bundled library versions in `uv.lock` before merging a release
+  PR. Use `uv lock --upgrade-package <name>` for a selected upgrade and run
+  `make check` and `make deb` against the updated lock. The `.deb` uses the
+  locked versions.
 - `make deb` runs `packaging/deb/build_deb.py`, which builds
   `dist/ember_<version>_amd64.deb` on Ubuntu 26.04 on x86_64. It needs
   `/usr/bin/python3.14`, `uv`, `dpkg-deb`, `objdump`, and the packages the

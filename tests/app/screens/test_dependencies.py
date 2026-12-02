@@ -101,11 +101,12 @@ SAMPLE = (
     ),
     _component(
         "pyside6",
-        deps.UPDATE_AVAILABLE,
+        deps.NEWER_UPSTREAM,
         group="libraries",
         label="PySide6",
-        newest="6.13.0",
-        note="Updates with the next Ember release.",
+        installed="6.12.0",
+        newest="6.12.1",
+        note="Bundled with Ember. Upgrades come through Ember releases.",
     ),
 )
 
@@ -198,8 +199,13 @@ def test_tiles_for_every_status(
     assert ember.versions.text() == "Installed 0.32.0 · Newest 0.33.0-1"
     assert ember.note is not None
     assert ember.note.text() == "Update Ember in the app or with apt."
-    assert tiles["pyside6"].note is not None
-    assert tiles["pyside6"].note.text() == "Updates with the next Ember release."
+    pyside = tiles["pyside6"]
+    assert (pyside.badge.text(), pyside.badge.tone()) == ("Newer upstream", "neutral")
+    assert pyside.versions.text() == "Installed 6.12.0 · Upstream 6.12.1"
+    assert pyside.note is not None
+    assert pyside.note.text() == (
+        "Bundled with Ember. Upgrades come through Ember releases."
+    )
 
 
 def test_command_only_for_update_and_install(
@@ -409,9 +415,13 @@ def test_subtitle_counts() -> None:
     update = _component("b", deps.UPDATE_AVAILABLE)
     missing = _component("c", deps.MISSING)
     failed = _component("d", deps.CHECK_FAILED)
+    upstream = _component("e", deps.NEWER_UPSTREAM, group="libraries")
     clock = datetime.datetime.fromtimestamp(now).strftime("%H:%M")
     assert subtitle(_report(current, newest_at=now), now) == (
         f"Everything is current. Newest versions read today {clock}."
+    )
+    assert subtitle(_report(current, upstream, newest_at=now), now) == (
+        f"No updates to apply. Newest versions read today {clock}."
     )
     assert subtitle(_report(update, update, update, newest_at=now), now) == (
         f"3 updates available. Newest versions read today {clock}."
@@ -480,9 +490,9 @@ def test_sidebar_count_follows_deps_changed(
     report = _report(*SAMPLE)
     context._deps = report
     context.deps_changed.emit(report)
-    assert window.nav["dependencies"].count() == report.counts() == 5
+    assert window.nav["dependencies"].count() == report.counts() == 4
     assert widget.subtitle.text().startswith(
-        "3 updates available, 2 items missing and 1 check failed."
+        "2 updates available, 2 items missing and 1 check failed."
     )
     assert screen_module.ordered(report)[0][0] == "apps"
     failed_skill = replace(
@@ -494,7 +504,7 @@ def test_sidebar_count_follows_deps_changed(
     report = _report(*SAMPLE, failed_skill)
     context._deps = report
     context.deps_changed.emit(report)
-    assert window.nav["dependencies"].count() == report.counts() == 6
+    assert window.nav["dependencies"].count() == report.counts() == 5
 
 
 def test_check_now_without_a_report_shows_one_spinner(
