@@ -1372,6 +1372,25 @@ def test_tip_popup_stays_on_the_screen(qapp: QApplication, qtbot: QtBot) -> None
         popup.hide_for(host)
 
 
+def test_tip_popup_can_anchor_to_a_point_inside_its_owner(qtbot: QtBot) -> None:
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(400, 300)
+    host.move(5, 5)
+    host.show()
+    anchor = QPoint(70, 50)
+    popup = widgets.tip_popup()
+    try:
+        popup.show_for(host, "Marker", anchor=anchor)
+        assert popup.pos() == host.mapToGlobal(anchor + QPoint(0, 4))
+        assert popup.windowFlags() & Qt.WindowType.WindowTransparentForInput
+        popup.show_for(host, "Chart")
+        assert popup.pos() == host.mapToGlobal(QPoint(0, host.height() + 4))
+        assert not popup.windowFlags() & Qt.WindowType.WindowTransparentForInput
+    finally:
+        popup.hide_for(host)
+
+
 def test_picker_elides_closed_value_without_tooltip(qtbot: QtBot) -> None:
     picker = widgets.Picker()
     qtbot.addWidget(picker)

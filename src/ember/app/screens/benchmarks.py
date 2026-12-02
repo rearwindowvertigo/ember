@@ -7,7 +7,11 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import (
+    QEvent,
     QFileSystemWatcher,
+    QLineF,
+    QObject,
+    QPoint,
     QPointF,
     QRectF,
     QSize,
@@ -15,7 +19,16 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
 )
-from PySide6.QtGui import QPainter, QPaintEvent, QPen, QTextOption, QWheelEvent
+from PySide6.QtGui import (
+    QHideEvent,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QShowEvent,
+    QTextOption,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -40,6 +53,7 @@ from ember import benchmark_recommendations, benchmarks, choices
 from ember.app import icons, theme, widgets
 from ember.app.screens.common import (
     CARD_MARGIN,
+    INFO_SPACING,
     SCREEN_SPACING,
     FittingRow,
     TooltipRow,
@@ -53,7 +67,11 @@ from ember.app.screens.common import (
     sentence,
     titled_card,
 )
-from ember.benchmark_recommendations import RecommendationPoint, RecommendationReport
+from ember.benchmark_recommendations import (
+    RecommendationPoint,
+    RecommendationReport,
+    RecommendationRoute,
+)
 from ember.benchmark_sources import (
     AA_KEY_URL,
     AA_TERMS_URL,
@@ -203,6 +221,56 @@ def _badge_position(point: QPointF, plot: QRectF, occupied: list[QPointF]) -> QP
     return point
 
 
+def _chart_hit(
+    position: QPointF,
+    centers: list[QPointF],
+    badges: list[tuple[QPointF, int]],
+    device_pixel: float,
+) -> tuple[int, ...]:
+    """Resolve nearest markers and badges, including connected subpixel markers."""
+    dots = [
+        (distance, index)
+        for index, center in enumerate(centers)
+        if (distance := QLineF(position, center).length()) <= 6
+    ]
+    numbers = [
+        (distance, index)
+        for center, index in badges
+        if (distance := QLineF(position, center).length()) <= 9
+    ]
+    nearest = min((distance for distance, _ in dots + numbers), default=math.inf)
+    group = {i for distance, i in dots if math.isclose(distance, nearest)}
+    pending = list(group)
+    while pending:
+        center = centers[pending.pop()]
+        for i, other in enumerate(centers):
+            if i not in group and QLineF(center, other).length() < device_pixel:
+                group.add(i)
+                pending.append(i)
+    group.update(i for distance, i in numbers if math.isclose(distance, nearest))
+    return tuple(sorted(group))
+
+
+def _route_line(route: RecommendationRoute) -> str:
+    app = engine_name(route["app"])
+    alias = " (family selector)" if route["is_alias"] else ""
+    return f"{app} · {route['model_id']} @ {route['effort']}{alias}"
+
+
+def _point_details(point: RecommendationPoint) -> str:
+    setup = (point["model"], point["effort"], point["configuration"])
+    lines = [
+        " · ".join(part for part in setup if part),
+        f"Index score: {_number(point['score'])}",
+        f"Gap to best: {_number(point['gap'])} points",
+        f"${_number(point['task_usd'])} per Index task",
+    ]
+    if point["release_date"]:
+        lines.append(f"Released {point['release_date']}")
+    lines.extend(_route_line(route) for route in point["routes"])
+    return "\n".join(lines)
+
+
 class RecommendationChart(QWidget):
     """Plot the shared report's costs, scores, frontier, and recommendations."""
 
@@ -211,11 +279,23 @@ class RecommendationChart(QWidget):
         super().__init__()
         self.setMinimumHeight(252)
         self.setAccessibleName("Intelligence Index score by USD per Index task")
+        self.setMouseTracking(True)
         self.report: RecommendationReport | None = None
+        self._centers: list[QPointF] = []
+        self._badges: list[tuple[QPointF, int]] = []
+        self._hit: tuple[int, ...] = ()
+        self._anchor = QPoint()
+        self._immediate = False
+        self._delay = QTimer(self)
+        self._delay.setSingleShot(True)
+        self._delay.setTimerType(Qt.TimerType.PreciseTimer)
+        self._delay.setInterval(300)
+        self._delay.timeout.connect(self._show_details)
         theme.signals.changed.connect(self.update)
 
     def set_report(self, report: RecommendationReport) -> None:
         """Show the exact scope and recommendation order in the report."""
+        self._clear_geometry()
         self.report = report
         description = (
             "The chart numbers match the recommendations below."
@@ -224,6 +304,74 @@ class RecommendationChart(QWidget):
         )
         self.setAccessibleDescription(f"{_COST_SCALE_NOTE} {description}")
         self.update()
+
+    def _clear_hit(self) -> None:
+        self._delay.stop()
+        if self._hit:
+            self._hit = ()
+            widgets.tip_popup().hide_for(self)
+
+    def _clear_geometry(self) -> None:
+        self._clear_hit()
+        self._centers.clear()
+        self._badges.clear()
+
+    def _show_details(self) -> None:
+        if self.report is not None and self._hit:
+            points = self.report["points"]
+            text = "\n\n".join(_point_details(points[i]) for i in self._hit)
+            widgets.tip_popup().show_for(self, text, anchor=self._anchor)
+            self._immediate = True
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: D102
+        self._anchor = event.position().toPoint()
+        hit = _chart_hit(
+            event.position(), self._centers, self._badges, 1 / self.devicePixelRatioF()
+        )
+        if hit == self._hit:
+            return
+        if not hit:
+            self._clear_hit()
+            return
+        self._hit = hit
+        if self._immediate:
+            self._show_details()
+        else:
+            self._delay.start()
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: D102
+        self._immediate = False
+        self._clear_hit()
+        super().leaveEvent(event)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: D102
+        # Scrolling moves the scroll area's content ancestor, not the chart.
+        parent = self.parentWidget()
+        while parent is not None:
+            parent.installEventFilter(self)
+            parent = parent.parentWidget()
+        super().showEvent(event)
+
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: D102
+        self._immediate = False
+        self._clear_geometry()
+        parent = self.parentWidget()
+        while parent is not None:
+            parent.removeEventFilter(self)
+            parent = parent.parentWidget()
+        super().hideEvent(event)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: D102
+        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+            self._clear_hit()
+        return super().eventFilter(watched, event)
+
+    def event(self, event: QEvent) -> bool:  # noqa: D102
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.DevicePixelRatioChange):
+            self._clear_geometry()
+        elif event.type() == QEvent.Type.Move:
+            self._clear_hit()
+        return super().event(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: ARG002, N802
         """Draw the plot with the current theme."""
@@ -248,6 +396,7 @@ class RecommendationChart(QWidget):
                 0, height + gutter, 0, -2 * height - gutter
             )
             if plot.height() <= 20:
+                self._clear_geometry()
                 return
 
             ticks = _score_ticks(low, high, plot.height(), metrics.lineSpacing())
@@ -259,6 +408,7 @@ class RecommendationChart(QWidget):
             right = max(gutter, min(tick_half_width, self.width() / 8))
             plot.adjust(left, 0, -right, 0)
             if plot.width() <= 20:
+                self._clear_geometry()
                 return
 
             def x(cost: float) -> float:
@@ -332,17 +482,21 @@ class RecommendationChart(QWidget):
                 painter.drawLine(start, end)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.color("text-muted"))
-            for point in report["points"]:
-                painter.drawEllipse(position(point), 3.5, 3.5)
+            centers = [position(point) for point in report["points"]]
+            for center in centers:
+                painter.drawEllipse(center, 3.5, 3.5)
             painter.setBrush(accent)
             for point in frontier:
                 painter.drawEllipse(point, 4, 4)
 
             badges: list[QPointF] = []
+            badge_targets: list[tuple[QPointF, int]] = []
             for index, point in enumerate(report["recommendations"], 1):
-                anchor = position(point)
+                point_index = report["points"].index(point)
+                anchor = centers[point_index]
                 badge = _badge_position(anchor, plot, badges)
                 badges.append(badge)
+                badge_targets.append((badge, point_index))
                 painter.setPen(accent)
                 painter.drawLine(anchor, badge)
                 painter.setPen(Qt.PenStyle.NoPen)
@@ -353,6 +507,10 @@ class RecommendationChart(QWidget):
                     Qt.AlignmentFlag.AlignCenter,
                     str(index),
                 )
+            if centers != self._centers or badge_targets != self._badges:
+                self._clear_hit()
+                self._centers = centers
+                self._badges = badge_targets
         finally:
             painter.end()
 
@@ -390,12 +548,7 @@ class _RouteDetails(QTextEdit):
         self.setFixedHeight(self.fontMetrics().height())
         self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
 
-        lines = []
-        for route in point["routes"]:
-            alias = " (family selector)" if route["is_alias"] else ""
-            app = engine_name(route["app"])
-            lines.append(f"{app} · {route['model_id']} @ {route['effort']}{alias}")
-        self.setPlainText("\n".join(lines))
+        self.setPlainText("\n".join(_route_line(route) for route in point["routes"]))
 
         measured = (
             point["model"],
@@ -627,7 +780,7 @@ class BenchmarksScreen(QWidget):
                 order.extend(self.lead_apps.values())
             else:
                 order.append(row.control)
-        order.append(self.open_engines)
+        order.extend((self.open_engines, self.chart_info))
         for routes in self._route_rows.values():
             order.extend((routes.button, routes))
         order.extend(
@@ -708,14 +861,19 @@ class BenchmarksScreen(QWidget):
         result.setContentsMargins(0, 0, 0, 0)
         result.setSpacing(theme.SPACE[2])
         self.chart = RecommendationChart()
-        result.addWidget(self.chart)
-        result.addWidget(
-            _plain_label(
-                f"{_COST_SCALE_NOTE} The line connects the cost and score frontier. "
-                "Shading shows scores at or above the cutoff.",
-                "secondary",
-            )
+        title = "Score and cost"
+        self.chart_info = widgets.InfoTip(
+            title,
+            f"{_COST_SCALE_NOTE} The line connects the cost and score frontier. "
+            "Shading shows scores at or above the cutoff.",
         )
+        heading = QHBoxLayout()
+        heading.setSpacing(INFO_SPACING)
+        heading.addWidget(_plain_label(title, "secondary"))
+        heading.addWidget(self.chart_info)
+        heading.addStretch(1)
+        result.addLayout(heading)
+        result.addWidget(self.chart)
         self.recommendation_table = QGridLayout()
         self.recommendation_table.setHorizontalSpacing(theme.SPACE[3])
         self.recommendation_table.setVerticalSpacing(theme.SPACE[0])

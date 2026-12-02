@@ -270,13 +270,16 @@ class TipPopup(QWidget):
         text: str,
         *,
         mode: Literal["hover", "keyboard"] = "hover",
+        anchor: QPoint | None = None,
     ) -> None:
-        """Show `text` under `owner`, wrapped at `TIP_WIDTH` when it is wider.
+        """Show text under the owner or at an anchor in its local coordinates.
 
         Attach the native popup to the owner's window before showing it.
         """
         if self.isVisible() and self.owner is owner and self.mode == "keyboard":
             mode = "keyboard"
+        # A point tip can cover the next hover target inside the same owner.
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, anchor is not None)
         self.winId()
         handle = self.windowHandle()
         parent = owner.window().windowHandle()
@@ -301,17 +304,18 @@ class TipPopup(QWidget):
         color = theme.color("on-primary").name()
         self.label.setStyleSheet(f"color: {color}; background: transparent;")
         self.adjustSize()
-        self.move(self._place(owner))
+        self.move(self._place(owner, anchor))
         self.show()
         self.raise_()
 
-    def _place(self, owner: QWidget) -> QPoint:
+    def _place(self, owner: QWidget, anchor: QPoint | None) -> QPoint:
         """Return a top-left under `owner`, kept on its screen.
 
         Near the bottom of the screen the window opens above `owner`; near
         the right edge it moves left.
         """
-        below = owner.mapToGlobal(QPoint(0, owner.height() + 4))
+        bottom = anchor if anchor is not None else QPoint(0, owner.height())
+        below = owner.mapToGlobal(bottom) + QPoint(0, 4)
         screen = owner.screen()
         if screen is None:
             return below
@@ -319,7 +323,8 @@ class TipPopup(QWidget):
         x = max(area.left(), min(below.x(), area.right() - self.width()))
         y = below.y()
         if y + self.height() > area.bottom():
-            y = owner.mapToGlobal(QPoint(0, 0)).y() - self.height() - 4
+            top = anchor if anchor is not None else QPoint()
+            y = owner.mapToGlobal(top).y() - self.height() - 4
         return QPoint(x, max(area.top(), y))
 
     def hide_for(self, owner: QWidget) -> None:

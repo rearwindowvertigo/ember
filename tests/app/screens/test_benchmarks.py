@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QFontMetrics, QPainter, QTextCursor
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtGui import QFontMetrics, QMouseEvent, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QTableWidget,
     QTextEdit,
+    QVBoxLayout,
     QWidget,
 )
 from pytestqt.qtbot import QtBot
@@ -28,6 +29,7 @@ from ember.app.screens.benchmarks import (
     BenchmarksScreen,
     RecommendationChart,
     _badge_position,
+    _chart_hit,
     _scale_cost,
     _score_ticks,
     _whole_dollar_ticks,
@@ -835,6 +837,22 @@ def test_chart_and_table_render_at_minimum_width_with_zero_and_ties(
         assert screen.rank_status.text() == "Best comparable score 0 · Cutoff 0"
         assert "$0 difference" in _texts(screen)
         assert not any("of reference score" in text for text in _texts(screen))
+
+        chart = screen.chart
+        area = screen.findChild(QScrollArea)
+        assert area is not None
+        area.ensureWidgetVisible(chart)
+        qapp.processEvents()
+        labels = ["GPT-6 Alpha · high", "GPT-6 Alpha · max", "GPT-6 Beta · max"]
+        qtbot.mouseMove(chart, chart._centers[0].toPoint())
+        popup = widgets.tip_popup()
+        qtbot.waitUntil(lambda: popup.isVisible() and popup.owner is chart)
+        assert [block.splitlines()[0] for block in popup.text().split("\n\n")] == labels
+        for (badge, _), setup in zip(chart._badges, labels, strict=True):
+            qtbot.mouseMove(chart, badge.toPoint())
+            assert popup.isVisible()
+            assert popup.text().splitlines()[0] == setup
+            assert "\n\n" not in popup.text()
     finally:
         theme.apply(qapp, previous_mode)
     assert no_refresh == []
@@ -1026,6 +1044,12 @@ def test_chart_maps_ticks_and_exact_scores_to_the_same_scale(
     assert [
         call.args[0].y() for call in draw_ellipse.call_args_list if call.args[1] == 3.5
     ] == pytest.approx([expected_y(low), expected_y(best)])
+    assert chart._centers == [
+        call.args[0] for call in draw_ellipse.call_args_list if call.args[1] == 3.5
+    ]
+    assert [center for center, _ in chart._badges] == [
+        call.args[0] for call in draw_ellipse.call_args_list if call.args[1] == 9
+    ]
     assert no_refresh == []
 
 
@@ -1043,6 +1067,137 @@ def test_recommendation_badges_separate_three_points_at_the_same_corner(
             for other in badges
         )
         badges.append(badge)
+
+
+def test_chart_hit_groups_subpixel_chains_and_equidistant_targets() -> None:
+    centers = [QPointF(x, 10) for x in (2.8, 2, 2.4, 3.3, 9.3)]
+    # At double scale each link is under half a logical pixel.
+    assert _chart_hit(centers[1], centers, [], 0.5) == (0, 1, 2)
+    assert _chart_hit(QPointF(6.3, 10), centers, [], 0.5) == (3, 4)
+    badge = QPointF(11.3, 10)
+    assert _chart_hit(badge, centers, [(badge, 1)], 0.5) == (1,)
+    assert _chart_hit(centers[4], centers, [(badge, 1)], 0.5) == (4,)
+    assert _chart_hit(QPointF(10.3, 10), centers, [(badge, 1)], 0.5) == (1, 4)
+
+
+def _hover(chart: RecommendationChart, position: QPointF) -> None:
+    QApplication.sendEvent(
+        chart,
+        QMouseEvent(
+            QEvent.Type.MouseMove,
+            position,
+            chart.mapToGlobal(position),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+
+
+def test_chart_hover_delay_switch_escape_and_data(
+    env: dict[str, str], qtbot: QtBot, qapp: QApplication, comparable: list[object]
+) -> None:
+    widgets.install_tooltips(qapp)
+    chart = RecommendationChart()
+    qtbot.addWidget(chart)
+    report = benchmark_recommendations.read(env)
+    first, middle, last = report["points"]
+    first["configuration"] = "<b>fast</b>"
+    first["task_usd"] = first["score"] = 0
+    first["gap"] = 64.8
+    # A gray dot, an unnumbered frontier point, and a numbered recommendation.
+    report["frontier"] = [middle, last]
+    report["recommendations"] = [last]
+    chart.set_report(report)
+    chart.show()
+    qtbot.waitUntil(lambda: bool(chart._centers))
+    a, b, c = chart._centers
+    popup = widgets.tip_popup()
+
+    _hover(chart, b)
+    qtbot.wait(100)
+    assert not popup.isVisible()
+    _hover(chart, a)
+    qtbot.wait(225)
+    assert not popup.isVisible()
+    qtbot.waitUntil(popup.isVisible)
+    assert popup.owner is chart
+    assert popup.text().splitlines() == [
+        "GPT-6.2 Sol · low · <b>fast</b>",
+        "Index score: 0",
+        "Gap to best: 64.8 points",
+        "$0 per Index task",
+        "Released 2026-06-01",
+        "Codex · gpt-6.2-sol @ low",
+        "OpenCode · openrouter/openai/gpt-6.2-sol @ low",
+    ]
+    assert popup.label.textFormat() == Qt.TextFormat.PlainText
+    _hover(chart, b)
+    assert "Index score: 61.2" in popup.text() and popup.isVisible()
+    qtbot.keyClick(chart, Qt.Key.Key_Escape)
+    _hover(chart, b + QPointF(1, 0))
+    qtbot.wait(320)
+    assert not popup.isVisible()
+    _hover(chart, c)
+    assert "Index score: 64.8" in popup.text() and popup.isVisible()
+    _hover(chart, QPointF(1, 1))
+    assert not popup.isVisible()
+    _hover(chart, chart._badges[0][0])
+    assert "Index score: 64.8" in popup.text() and popup.isVisible()
+    QApplication.sendEvent(chart, QEvent(QEvent.Type.Leave))
+    _hover(chart, a)
+    assert not popup.isVisible()
+    _hover(chart, QPointF(1, 1))
+    qtbot.wait(320)
+    assert not popup.isVisible()
+
+
+def test_chart_hover_uses_repainted_geometry_and_ends_on_scroll_or_hide(
+    env: dict[str, str], qtbot: QtBot, comparable: list[object]
+) -> None:
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    content = QWidget()
+    layout = QVBoxLayout(content)
+    chart = RecommendationChart()
+    layout.addWidget(chart)
+    layout.addSpacing(400)
+    area.setWidget(content)
+    area.setWidgetResizable(True)
+    report = benchmark_recommendations.read(env)
+    chart.set_report(report)
+    area.resize(400, 320)
+    area.show()
+    qtbot.waitUntil(lambda: bool(chart._centers))
+    old = chart._centers[-1]
+    popup = widgets.tip_popup()
+    _hover(chart, old)
+    qtbot.waitUntil(popup.isVisible)
+    area.resize(600, 320)
+    assert not popup.isVisible()
+    qtbot.waitUntil(lambda: bool(chart._centers) and chart._centers[-1] != old)
+    _hover(chart, old)
+    assert not popup.isVisible()
+    _hover(chart, chart._centers[-1])
+    qtbot.waitUntil(popup.isVisible)
+    bar = area.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    assert not popup.isVisible()
+    bar.setValue(0)
+    _hover(chart, chart._centers[-1])
+    qtbot.waitUntil(popup.isVisible)
+    area.hide()
+    assert not popup.isVisible()
+    area.show()
+    qtbot.waitUntil(lambda: bool(chart._centers))
+    _hover(chart, chart._centers[-1])
+    popup.show_for(area, "Another owner")
+    chart.set_report({**report, "points": [], "recommendations": [], "frontier": []})
+    qtbot.wait(320)
+    assert popup.isVisible() and popup.owner is area
+    popup.hide_for(area)
+    _hover(chart, old)
+    assert not chart._hit
 
 
 def test_benchmarks_navigation_and_keyboard_order(
@@ -1085,12 +1240,18 @@ def test_benchmarks_navigation_and_keyboard_order(
         screen.lead_apps["opencode"],
         screen._lead_rows[2].info,
         screen.one_per_model,
+        screen.chart_info,
         low,
     ]
     for target in steps:
         qtbot.keyClick(window, Qt.Key.Key_Tab)
         assert qapp.focusWidget() is target
         assert widgets.focus_visible(target)
+        if target is screen.chart_info:
+            assert widgets.tip_popup().owner is target
+            assert widgets.tip_popup().isVisible()
+            assert "The cost axis is linear through $0.25" in target.toolTip()
+            assert all("cost axis is linear" not in line for line in _texts(screen))
 
     low_routes = [
         "Codex · gpt-6.2-sol @ low",
