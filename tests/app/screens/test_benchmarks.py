@@ -805,7 +805,12 @@ def test_explicit_index_only_refresh_retains_due_data_and_ignores_double_click(
         screen.refresh_button.click()
     finally:
         release.set()
-    qtbot.waitUntil(lambda: "fixture Index error" in screen.aa_status.text())
+    qtbot.waitUntil(
+        lambda: (
+            screen.refresh_button.isEnabled()
+            and "fixture Index error" in screen.aa_status.text()
+        )
+    )
     assert "retained" in screen.aa_status.text()
     assert "refresh due" in screen.aa_status.text()
     assert "Kept the saved" in screen.refresh_status.text()
@@ -1140,10 +1145,11 @@ def test_chart_hover_delay_switch_escape_and_data(
     popup = widgets.tip_popup()
 
     _hover(chart, b)
-    qtbot.wait(100)
+    assert chart._delay.isActive() and chart._delay.interval() == 300
     assert not popup.isVisible()
+    pending_timer = chart._delay.timerId()
     _hover(chart, a)
-    qtbot.wait(225)
+    assert chart._delay.isActive() and chart._delay.timerId() != pending_timer
     assert not popup.isVisible()
     qtbot.waitUntil(popup.isVisible)
     assert popup.owner is chart
