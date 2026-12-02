@@ -4729,7 +4729,7 @@ The list is `ember/data/components.toml` in the package:
 | `git` | git | `system` | apt `git` | apt | `sudo apt install --only-upgrade git` | `sudo apt install git` |
 | `python3` | Python | `system` | apt `python3` | apt | `sudo apt install --only-upgrade python3` | `sudo apt install python3` |
 | `xdg-terminal-exec` | xdg-terminal-exec | `system` | apt `xdg-terminal-exec` | apt | `sudo apt install --only-upgrade xdg-terminal-exec` | `sudo apt install xdg-terminal-exec` |
-| `pyside6` | PySide6 | `libraries` | Python package `PySide6-Essentials` | PyPI `PySide6-Essentials` | none; note "Updates with the next Ember release." | none; note "Reinstall Ember." |
+| `pyside6` | PySide6 | `libraries` | Python package `PySide6-Essentials` | PyPI `PySide6-Essentials` | through Ember releases | none; note "Reinstall Ember." |
 
 The groups are `apps` (engines and apps), `system` (system tools) and
 `libraries` (Ember's libraries).
@@ -4749,7 +4749,7 @@ not valid:
 | `methods` | Optional: ordered `[[components.methods]]` tables with `path` and `update`, or `kind = "dpkg"` and `update`; replaces `update` for engines |
 | `updater` | Required with engine methods: `codex update`, `opencode upgrade` or `claude update`, used when no method matches |
 | `install` | Optional: the command shown while the component is missing |
-| `update_note` | Optional: shown while an update is available and there is no `update` |
+| `update_note` | Optional: shown for `update available` or `newer upstream` when there is no update command |
 | `install_note` | Optional: shown while the component is missing and there is no `install` |
 
 ### Skill link
@@ -4873,8 +4873,13 @@ give a check failure.
 |---|---|
 | `missing` | The installed read found nothing; the newest version is not read |
 | `check failed` | A read failed, a needed version was neither read nor cached, or the versions cannot be compared; `error` names each read that failed (`installed version`, `newest version` or `comparison`) and why. The installed version is kept when it was read |
+| `newer upstream` | An Ember library has a newer upstream version and no separate updater |
 | `update available` | The installed version is older than the newest |
 | `current` | Otherwise |
+
+The Dependencies screen shows `newer upstream` as an informational badge
+with both versions. It does not count in the update summary or sidebar
+badge. Ember upgrades its bundled libraries through the Ember package.
 
 When the source reports a version older than the installed one, such as apt
 lists read before a newer package was installed, `newest` is the installed
@@ -4882,9 +4887,11 @@ version.
 
 `command` is the update command while an update is available and the install
 command while missing, with `command_kind` `update` or `install`; otherwise
-both are null, except for skill commands and notes described above. `note` is `update_note` or `install_note` for that status when
-there is no command for it, or the could-not-tell note alongside an update
-command when no install method matched; otherwise null.
+both are null, except for skill commands and notes described above. `note`
+is `update_note` for `update available` or `newer upstream`, or `install_note`
+for `missing`, when there is no command for that status. It can also be
+the could-not-tell note alongside an update command when no install method
+matched; otherwise it is null.
 
 ### Cache
 

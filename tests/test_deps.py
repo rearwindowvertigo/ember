@@ -611,22 +611,27 @@ label = "Lib"
 group = "libraries"
 installed = {{ kind = "python", package = "{package}" }}
 newest = {{ kind = "pypi", package = "{package}" }}
-update_note = "Updates with the next Ember release."
+update_note = "Bundled with Ember. Upgrades come through Ember releases."
 install_note = "Reinstall Ember."
 """
 
 
-def test_python_update_available_shows_update_note(env: dict[str, str]) -> None:
+def test_newer_bundled_library_is_informational(env: dict[str, str]) -> None:
     from importlib.metadata import version
 
     installed = version("pytest")
     url = "https://pypi.org/pypi/pytest/json"
     fetch = Fetcher({url: json.dumps({"info": {"version": "999.0"}})})
-    item = _one(_read(env, PYTHON.format(package="pytest"), fetch))
-    assert item.status == deps.UPDATE_AVAILABLE
-    assert item.installed == installed
+    components = PYTHON.format(package="pytest")
+    report = _read(env, components, fetch)
+    item = _one(report)
+    assert item.status == deps.NEWER_UPSTREAM
+    assert (item.installed, item.newest) == (installed, "999.0")
     assert item.command is None and item.command_kind is None
-    assert item.note == "Updates with the next Ember release."
+    assert item.note == "Bundled with Ember. Upgrades come through Ember releases."
+    assert report.counts() == 0
+    assert _read(env, components, fetch, installed=False, newest="never") == report
+    assert fetch.calls == [url]
 
 
 def test_python_current(env: dict[str, str]) -> None:

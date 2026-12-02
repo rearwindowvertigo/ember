@@ -784,6 +784,8 @@ class _DepsFetch:
             return '{"version": "1.0.0"}'
         if url == updates.PACKAGES_URL:
             return "Package: ember\nVersion: 0.33.0-1\n"
+        if url == deps.PYPI_URL.format(package="PySide6-Essentials"):
+            return '{"info": {"version": "999.0"}}'
         raise OSError("no network")
 
 
@@ -844,7 +846,9 @@ def test_deps_text(
         "  install: emb skill install",
         "tmux: update available, installed 1.0, newest 1.1",
     ]
-    assert lines[-1].startswith("PySide6: ")
+    assert lines[-2].startswith("PySide6: newer upstream, installed ")
+    assert lines[-2].endswith(", newest 999.0")
+    assert lines[-1] == "  Bundled with Ember. Upgrades come through Ember releases."
     assert "resolved path:" not in captured.out
 
 
@@ -875,6 +879,13 @@ def test_deps_json_and_refresh(
         "0.33.0-1",
     )
     assert ember["note"] == "Update Ember in the app or with apt."
+    pyside = data["components"][-1]
+    assert (pyside["id"], pyside["status"], pyside["newest"]) == (
+        "pyside6",
+        "newer upstream",
+        "999.0",
+    )
+    assert pyside["command"] is None and pyside["command_kind"] is None
     assert deps_fetch.calls.count(codex) == 1
     assert deps_fetch.calls.count(updates.PACKAGES_URL) == 1
     assert main(["deps", "--json"], env=env) == 0
