@@ -510,6 +510,65 @@ def test_rapid_saves_render_only_confirmed_settings_after_a_failure(
     assert comparable == []
 
 
+def test_evidence_card_keyboard_focus_and_empty_refresh(
+    env: dict[str, str],
+    qtbot: QtBot,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = _screen(env, qtbot)
+    screen.show()
+    with qtbot.waitActive(screen):
+        screen.activateWindow()
+    widgets.install_focus_tracking(qapp)
+
+    public = screen.public_card.toggle
+    worker = screen.worker_card.toggle
+    for button, title in ((public, "Public sources"), (worker, "Worker evidence")):
+        assert button.accessibleName() == title
+        assert button.isChecked() and button.accessibleDescription() == "Expanded"
+
+    screen.aa_key.setFocus()
+    qtbot.keyClick(screen, Qt.Key.Key_Tab)
+    assert widgets.focus_visible(public)
+    qtbot.keyClick(public, Qt.Key.Key_Space)
+    assert public.accessibleDescription() == "Collapsed"
+    assert _texts(screen.public_card) == ["Public sources"]
+    assert screen.benchmark_summary.isVisible()
+
+    qtbot.keyClick(screen, Qt.Key.Key_Tab)
+    assert widgets.focus_visible(worker)
+    qtbot.keyClick(screen, Qt.Key.Key_Backtab)
+    assert widgets.focus_visible(public)
+
+    refresh = benchmarks.refresh
+    entered, release = threading.Event(), threading.Event()
+
+    def delayed(env: Mapping[str, str]) -> benchmarks.Report:
+        entered.set()
+        assert release.wait(5)
+        return refresh(env)
+
+    monkeypatch.setattr(benchmarks, "refresh", delayed)
+    try:
+        screen.refresh_button.click()
+        qtbot.waitUntil(entered.is_set)
+        qtbot.keyClick(public, Qt.Key.Key_Space)
+        qtbot.keyClick(screen, Qt.Key.Key_Tab)
+        assert widgets.focus_visible(worker)
+        qtbot.keyClick(worker, Qt.Key.Key_Space)
+    finally:
+        release.set()
+
+    qtbot.waitUntil(lambda: not screen._refreshing and not screen._reading)
+    assert "shortlist worker models" in screen.refresh_status.text()
+    assert public.isChecked() and public.accessibleDescription() == "Expanded"
+    assert len(_texts(screen.public_card)) > 1
+    assert not worker.isChecked() and worker.accessibleDescription() == "Collapsed"
+    assert _texts(screen.worker_card) == ["Worker evidence"]
+    assert widgets.focus_visible(worker)
+
+
 def test_benchmarks_show_external_refresh_and_collapse_related_results(
     env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -561,9 +620,25 @@ def test_benchmarks_show_external_refresh_and_collapse_related_results(
     assert updated in _texts(screen)
     assert "Different effort." in _texts(screen)
 
+    screen.worker_card.toggle.click()
+    assert screen.related.isChecked() and not screen.related.isVisibleTo(screen)
+    assert _texts(screen.worker_card) == ["Worker evidence"]
+    assert any("last checked" in text for text in _texts(screen.public_card))
+    screen.public_card.toggle.click()
+    screen.worker_card.toggle.click()
+    assert updated in _texts(screen.worker_card)
+    assert _texts(screen.public_card) == ["Public sources"]
+    screen.worker_card.toggle.click()
+
     benchmarks.cache_path(env).write_text("invalid cache")
     qtbot.waitUntil(lambda: screen.related.isHidden())
-    assert "Could not read saved source statuses." in _texts(screen)
+    assert _texts(screen.public_card) == ["Public sources"]
+    assert _texts(screen.worker_card) == ["Worker evidence"]
+    screen.public_card.toggle.click()
+    assert "Could not read saved source statuses." in _texts(screen.public_card)
+    screen.worker_card.toggle.click()
+    assert "Could not read saved worker evidence." in _texts(screen.worker_card)
+    assert not screen.related.isChecked()
     assert updated not in _texts(screen)
 
 

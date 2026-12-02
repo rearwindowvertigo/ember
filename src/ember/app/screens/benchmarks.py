@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QPushButton,
     QScrollArea,
     QSizePolicy,
     QSpacerItem,
@@ -38,6 +39,8 @@ from shiboken6 import isValid
 from ember import benchmark_recommendations, benchmarks, choices
 from ember.app import icons, theme, widgets
 from ember.app.screens.common import (
+    CARD_MARGIN,
+    SCREEN_SPACING,
     FittingRow,
     TooltipRow,
     align_controls,
@@ -88,6 +91,47 @@ def _section_title(text: str) -> QLabel:
     heading = _plain_label(text)
     heading.setFont(theme.font("heading"))
     return heading
+
+
+def _draw_disclosure(button: QPushButton) -> None:
+    expanded = button.isChecked()
+    name = "chevron-down" if expanded else "chevron-right"
+    widgets.set_icon(button, icons.icon(name, theme.color("text-secondary"), 16))
+    button.setAccessibleDescription("Expanded" if expanded else "Collapsed")
+
+
+class _EvidenceCard(widgets.Card):
+    """A headed card whose disclosure controls its entire body."""
+
+    def __init__(self, title: str) -> None:
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(CARD_MARGIN, CARD_MARGIN, CARD_MARGIN, CARD_MARGIN)
+        layout.setSpacing(SCREEN_SPACING)
+
+        self.toggle = widgets.button("", size="sm")
+        self.toggle.setFixedSize(theme.CONTROL_SM, theme.CONTROL_SM)
+        self.toggle.setIconSize(QSize(16, 16))
+        self.toggle.setAccessibleName(title)
+        self.toggle.setCheckable(True)
+        header = QHBoxLayout()
+        header.setSpacing(theme.SPACE[1])
+        header.addWidget(self.toggle)
+        header.addWidget(_section_title(title), 1)
+        layout.addLayout(header)
+
+        body = QWidget()
+        self.body_layout = QVBoxLayout(body)
+        self.body_layout.setContentsMargins(0, 0, 0, 0)
+        self.body_layout.setSpacing(layout.spacing())
+        layout.addWidget(body)
+        self.toggle.toggled.connect(body.setVisible)
+        self.toggle.toggled.connect(self._draw_button)
+        self.toggle.setChecked(True)
+        theme.signals.changed.connect(self._draw_button)
+
+    def _draw_button(self) -> None:
+        _draw_disclosure(self.toggle)
 
 
 def _number(value: float) -> str:
@@ -380,10 +424,7 @@ class _RouteDetails(QTextEdit):
         self._draw_button()
 
     def _draw_button(self) -> None:
-        expanded = self.button.isChecked()
-        name = "chevron-down" if expanded else "chevron-right"
-        self.button.setIcon(icons.icon(name, theme.color("text-secondary"), 16))
-        self.button.setAccessibleDescription("Expanded" if expanded else "Collapsed")
+        _draw_disclosure(self.button)
 
     def _apply_theme(self) -> None:
         self._draw_button()
@@ -558,13 +599,14 @@ class BenchmarksScreen(QWidget):
 
         layout.addWidget(self._lead_card())
         layout.addWidget(self._analysis_card())
-        public_card, public_layout = titled_card("Public sources")
+        self.public_card = _EvidenceCard("Public sources")
         self.public_status = _plain_label("Reading saved source statuses…", "secondary")
-        public_layout.addWidget(self.public_status)
+        self.public_card.body_layout.addWidget(self.public_status)
         self.public_sources_body = QVBoxLayout()
-        public_layout.addLayout(self.public_sources_body)
-        layout.addWidget(public_card)
-        layout.addWidget(self._worker_card())
+        self.public_card.body_layout.addLayout(self.public_sources_body)
+        layout.addWidget(self.public_card)
+        self.worker_card = self._worker_card()
+        layout.addWidget(self.worker_card)
         layout.addStretch(1)
 
         align_controls(self._lead_rows)
@@ -588,7 +630,16 @@ class BenchmarksScreen(QWidget):
         order.append(self.open_engines)
         for routes in self._route_rows.values():
             order.extend((routes.button, routes))
-        order.extend((self.aa_key, self.aa_remove, self.aa_matrix, self.related))
+        order.extend(
+            (
+                self.aa_key,
+                self.aa_remove,
+                self.aa_matrix,
+                self.public_card.toggle,
+                self.worker_card.toggle,
+                self.related,
+            )
+        )
         chain_tab_order(order)
 
     def _lead_card(self) -> QWidget:
@@ -697,8 +748,9 @@ class BenchmarksScreen(QWidget):
         layout.addWidget(actions)
         return card
 
-    def _worker_card(self) -> QWidget:
-        card, layout = titled_card("Worker evidence")
+    def _worker_card(self) -> _EvidenceCard:
+        card = _EvidenceCard("Worker evidence")
+        layout = card.body_layout
         self.benchmark_summary = _plain_label(
             "Reading saved worker evidence…", "secondary"
         )
@@ -1082,14 +1134,10 @@ class BenchmarksScreen(QWidget):
 
     def _toggle_related(self, shown: bool) -> None:
         self._related_results.setVisible(shown)
-        self.related.setAccessibleDescription("Expanded" if shown else "Collapsed")
         self._draw_related_icon()
 
     def _draw_related_icon(self) -> None:
-        name = "chevron-down" if self.related.isChecked() else "chevron-right"
-        widgets.set_icon(
-            self.related, icons.icon(name, theme.color("text-secondary"), 16)
-        )
+        _draw_disclosure(self.related)
 
     def _update_actions(self) -> None:
         available = not (self._refreshing or self._saving_key)
