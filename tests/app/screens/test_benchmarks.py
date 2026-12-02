@@ -311,6 +311,26 @@ def test_recommendation_expansion_and_focus_follow_the_saved_pairs(
     assert comparable == []
 
 
+def test_route_buttons_accept_tab_immediately_after_redraw(
+    env: dict[str, str], qtbot: QtBot, comparable: list[object]
+) -> None:
+    screen = _screen(env, qtbot)
+    screen.show()
+    with qtbot.waitActive(screen):
+        screen.activateWindow()
+    report = screen.chart.report
+    assert report is not None
+    original, _, _ = _route_buttons(screen)
+    original.setFocus(Qt.FocusReason.TabFocusReason)
+
+    screen._draw_recommendations(report)
+    first, second, _ = _route_buttons(screen)
+    assert first is not original and first.hasFocus()
+    qtbot.keyClick(screen, Qt.Key.Key_Tab)
+    assert second.hasFocus()
+    assert comparable == []
+
+
 def test_saved_report_redraw_keeps_route_focus_while_window_is_inactive(
     env: dict[str, str],
     qtbot: QtBot,

@@ -624,6 +624,8 @@ def _fill_table(
         routes = _RouteDetails(point)
         route_rows[pair] = routes
         layout.addWidget(routes.button, row, 0, 2, 1, Qt.AlignmentFlag.AlignTop)
+        # Make every button ready for Tab before the restored focus takes effect.
+        routes.button.show()
 
         release = _plain_label(f"{index}. {point['model']}")
         release.setFont(theme.font("label"))
@@ -1121,8 +1123,6 @@ class BenchmarksScreen(QWidget):
         target: QWidget = self.margin
         if rows:
             target = self._route_rows.get(key, rows[min(index, len(rows) - 1)]).button
-            # A new layout child must be shown before it can take focus.
-            target.show()
         target.setFocus(Qt.FocusReason.OtherFocusReason)
 
         def reveal() -> None:
