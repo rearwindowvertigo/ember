@@ -13,7 +13,7 @@ from typing import Any, TextIO
 
 from ember import paths, prepare
 from ember.engines import Driver
-from ember.panels import record
+from ember.panels import record, source
 from ember.runs import exits, worktrees
 from ember.runs import record as runs
 from ember.runs.core import (
@@ -40,6 +40,153 @@ class RetryRefused(Exception):  # noqa: N818 - command diagnostic.
 
 class MemberMissingError(Exception):
     """The panel has no member with the requested number."""
+
+
+class TrustRefused(Exception):  # noqa: N818 - command diagnostic.
+    """The source is untrusted for the selected Codex members."""
+
+    def __init__(
+        self,
+        error: RunError,
+        checkout: str,
+        members: Sequence[Mapping[str, Any]],
+        *,
+        planned: bool,
+    ) -> None:
+        """Keep the checkout, trust folder and affected members for the CLI."""
+        super().__init__(str(error))
+        self.checkout = checkout
+        self.root = str(error.context["dir"])
+        self.members = members
+        self.planned = planned
+
+
+def check_trust(
+    core: Core,
+    top: str,
+    members: Sequence[Mapping[str, Any]],
+    *,
+    planned: bool = False,
+    root: Path | None = None,
+) -> None:
+    """Check Codex's source trust once for every member that needs it."""
+    affected = [member for member in members if member["engine"] == "codex"]
+    if affected:
+        if root is None:
+            root = Path(top) if planned else core.repository_common(top).parent
+        try:
+            core.check_codex_trust(root)
+        except RunError as error:
+            raise TrustRefused(error, top, affected, planned=planned) from error
+
+
+def _preparing_members(panel: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Find the last preparation batch, defaulting to the panel in old records."""
+    numbers = panel.get("admission_members")
+    return [
+        member
+        for member in panel["members"]
+        if numbers is None or member["n"] in numbers
+    ]
+
+
+def trust_root(member: Mapping[str, Any], env: Mapping[str, str]) -> str | None:
+    """Read a recorded Codex trust refusal, including the v0.39.0 diagnostic."""
+    if root := member.get("trust_root"):
+        return root
+    attempts = member["attempts"]
+    if (
+        member["engine"] != "codex"
+        or member["status"] != "failed"
+        or not attempts
+        or attempts[-1]["kind"] not in ("start", "retry")
+        or attempts[-1]["exit"] not in (exits.UNAVAILABLE, exits.ENGINE_FAILED)
+    ):
+        return None
+    run_id = member["run"]
+    if run_id and attempts[-1]["exit"] == exits.UNAVAILABLE:
+        with contextlib.suppress(runs.RecordError):
+            saved = runs.load(run_id, env)
+            if saved.last_variant == "trust" and saved.last_exit == exits.UNAVAILABLE:
+                return str(Path(saved.common).parent) if saved.common else saved.repo
+    reason = (member["reason"] or "").removeprefix(f"{run_id}: ")
+    prefix = "Codex does not trust "
+    suffix = (
+        "; the owner trusts it by running codex there once "
+        "and choosing to trust the folder"
+    )
+    if reason.startswith(prefix) and reason.endswith(suffix):
+        return reason.removeprefix(prefix).removesuffix(suffix) or None
+    return None
+
+
+def _trust_stopped_numbers(
+    panel: Mapping[str, Any], env: Mapping[str, str]
+) -> set[int]:
+    """Return the member numbers in a batch stopped before any session started."""
+    if panel.get("admission") != "stopped":
+        return set()
+    batch = _preparing_members(panel)
+    if not any(trust_root(member, env) for member in batch):
+        return set()
+    # v0.39.0 recorded no batch membership. The stopped gate applies to the
+    # whole panel only if no member has been retried.
+    if "admission_members" not in panel and any(
+        attempt["kind"] == "retry" for member in batch for attempt in member["attempts"]
+    ):
+        return set()
+    return {member["n"] for member in batch}
+
+
+def _never_launched(
+    panel_id: str,
+    member: Mapping[str, Any],
+    trust_stopped: set[int],
+    env: Mapping[str, str],
+) -> bool:
+    """Read explicit proof or recognize a legacy member's sole start attempt."""
+    if "unstarted" in member:
+        return member["unstarted"]
+    run_id = member["run"]
+    attempts = member["attempts"]
+    if not attempts:
+        return run_id is None and member["status"] in ("pending", "not started")
+    if len(attempts) != 1 or attempts[0]["kind"] != "start":
+        return False
+    if member["status"] not in ("failed", "not started"):
+        return False
+    if member["n"] not in trust_stopped and not trust_root(member, env):
+        return False
+    if run_id is None:
+        return True
+    with contextlib.suppress(runs.RecordError):
+        saved = runs.load(run_id, env)
+        parent = saved.parent or {}
+        return (
+            parent.get("command") == "panel"
+            and parent.get("id") == panel_id
+            and saved.status in (runs.FAILED, runs.CLOSED)
+            and saved.last_start_failure
+            and saved.turn == 0
+            and saved.turn_state is None
+        )
+    return False
+
+
+def unstarted(panel: Mapping[str, Any], env: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Select members known to have launched no session in any attempt."""
+    trust_stopped = _trust_stopped_numbers(panel, env)
+    if panel.get("admission") == "preparing" or (
+        panel.get("admission") == "stopped" and not trust_stopped
+    ):
+        return []
+    return [
+        member
+        for member in panel["members"]
+        if member["status"] != "answered"
+        and member["reply"] is None
+        and _never_launched(panel["id"], member, trust_stopped, env)
+    ]
 
 
 @dataclass
@@ -88,6 +235,7 @@ class _Job:
     began: float | None = None
     elapsed: float = 0.0
     admission: threading.Event = field(default_factory=threading.Event)
+    previously_unstarted: bool = False
 
 
 def _reason(diagnostics: str, default: str) -> str:
@@ -275,6 +423,10 @@ class _Coordinator:
                 break
         with self.mutex:
             if self.cutoff():
+                if root := job.member.get("trust_root"):
+                    raise RunError(
+                        exits.UNAVAILABLE, job.member["reason"], "trust", dir=root
+                    )
                 raise RunError(
                     exits.PREPARATION_FAILED
                     if self.panel.get("admission") != "admitted"
@@ -288,6 +440,9 @@ class _Coordinator:
         """Permanently stop the batch and interrupt its preparation groups."""
         self.panel["admission"] = "stopped"
         self.preparation_stop.set()
+        for job in self.jobs:
+            if job.previously_unstarted:
+                job.member["unstarted"] = True
         self.persist()
 
     def unadmitted(self, job: _Job, diagnostics: str) -> bool:
@@ -300,13 +455,22 @@ class _Coordinator:
                 runs.load(job.member["run"], self.env) if job.member["run"] else None
             )
             preparation = saved.preparation if saved else None
-            peer = job.member["n"] in self.ready or (
-                preparation is not None
-                and preparation.get("message") == "preparation stopped before starting"
+            peer = not job.member.get("trust_root") and (
+                job.member["n"] in self.ready
+                or (
+                    preparation is not None
+                    and preparation.get("message")
+                    == "preparation stopped before starting"
+                )
+            )
+            failure = (
+                exits.UNAVAILABLE
+                if job.member.get("trust_root")
+                else exits.PREPARATION_FAILED
             )
             job.member.update(
                 status="not started" if peer else "failed",
-                exit=None if peer else exits.PREPARATION_FAILED,
+                exit=None if peer else failure,
                 reason=(
                     "panel admission stopped before this member started"
                     if peer
@@ -352,7 +516,12 @@ class _Coordinator:
             if self.cutoff():
                 return False
             if kind == "start":
-                job.member["status"] = "starting"
+                # From this write until Core reports back, launch is possible.
+                job.previously_unstarted = job.member.get(
+                    "unstarted",
+                    not job.member["attempts"] and job.member["run"] is None,
+                )
+                job.member.update(status="starting", unstarted=False)
             else:
                 job.member["status"] = "running"
             if job.began is None:
@@ -366,13 +535,26 @@ class _Coordinator:
             self.persist()
             return True
 
-    def completed_attempt(self, job: _Job, code: int) -> bool:
+    def completed_attempt(
+        self,
+        job: _Job,
+        code: int,
+        error: RunError | None = None,
+        *,
+        no_session_attempt: bool = False,
+    ) -> bool:
         """Persist the completed exit before another attempt can start."""
         with self.mutex:
             if self.ended or self.failed.is_set():
                 return False
             job.member["attempts"][-1]["exit"] = code
             job.member["exit"] = code
+            if no_session_attempt and job.previously_unstarted:
+                job.member["unstarted"] = True
+            if error is not None and error.variant == "trust":
+                job.member.update(
+                    trust_root=str(error.context["dir"]), reason=str(error)
+                )
             self.flush(job)
             self.persist()
             return True
@@ -515,6 +697,9 @@ class _Coordinator:
                             base=self.panel["base"],
                             parent=runs.parent("panel", self.panel["id"]),
                             read=tuple(self.panel["read"]),
+                            include_standing_read=not self.panel.get(
+                                "question_only", False
+                            ),
                             trailers=(),
                             claim=None,
                             window=False,
@@ -522,7 +707,12 @@ class _Coordinator:
                     )
                 )
             diagnostics = job.err.getvalue()
-            if not self.completed_attempt(job, code):
+            if not self.completed_attempt(
+                job,
+                code,
+                core.last_error,
+                no_session_attempt=not recovering and not core.start_session_attempted,
+            ):
                 return
             if self.unadmitted(job, diagnostics):
                 return
@@ -580,8 +770,8 @@ class _Coordinator:
         self, members: Sequence[dict[str, Any]], recovering: bool, spacing: float
     ) -> Outcome:
         """Start jobs in order, wait for their completion and finalize once."""
-        if not recovering and self.needs_preparation():
-            return self.prepare_members(members, spacing)
+        if not recovering and (common := self.preparation_common()) is not None:
+            return self.prepare_members(members, spacing, common)
         self.deadline = time.monotonic() + self.panel["timeout_minutes"] * 60
         for index, member in enumerate(members):
             if self.cutoff():
@@ -596,21 +786,21 @@ class _Coordinator:
             self.pause(self.poll)
         return self.finalize()
 
-    def needs_preparation(self) -> bool:
-        """Resolve the standing command without changing unset panel records."""
+    def preparation_common(self) -> Path | None:
+        """Return the common Git folder if its repository has preparation."""
         common = Core(self.env)._git_out(
             self.panel["dir"], "rev-parse", "--path-format=absolute", "--git-common-dir"
         )
         if common is None:
             raise record.PanelError(self.panel["id"], "cannot find the git folder")
-        return bool(prepare.lookup(common, env=self.env))
+        return Path(common).resolve() if prepare.lookup(common, env=self.env) else None
 
     def prepare_members(
-        self, members: Sequence[dict[str, Any]], spacing: float
+        self, members: Sequence[dict[str, Any]], spacing: float, common: Path
     ) -> Outcome:
         """Retain ownership of preparation groups across persistence failures."""
         try:
-            return self._prepare_members(members, spacing)
+            return self._prepare_members(members, spacing, common)
         finally:
             if self.failed.is_set() and not any(
                 job.admission.is_set() for job in self.jobs
@@ -625,10 +815,11 @@ class _Coordinator:
                 thread.join(self.poll)
 
     def _prepare_members(
-        self, members: Sequence[dict[str, Any]], spacing: float
+        self, members: Sequence[dict[str, Any]], spacing: float, common: Path
     ) -> Outcome:
         """Prepare all worktrees, then start the deadline and admit members."""
         self.panel["admission"] = "preparing"
+        self.panel["admission_members"] = [member["n"] for member in members]
         self.persist()
         for member in members:
             self.launch(member, False)
@@ -642,8 +833,29 @@ class _Coordinator:
                 self.stop_admission()
             else:
                 self.panel["admission"] = "admitted"
-                self.deadline = time.monotonic() + self.panel["timeout_minutes"] * 60
+                prepared = self.panel.pop("admission_members")
                 self.persist()
+                # Check after the record write, just before releasing the first session.
+                try:
+                    check_trust(
+                        Core(self.env), self.panel["dir"], members, root=common.parent
+                    )
+                except TrustRefused as error:
+                    self.panel["admission_members"] = prepared
+                    for affected in error.members:
+                        member = self.panel["members"][affected["n"] - 1]
+                        member.update(
+                            status="failed",
+                            exit=exits.UNAVAILABLE,
+                            reason=str(error),
+                            trust_root=error.root,
+                        )
+                        member["attempts"][-1]["exit"] = exits.UNAVAILABLE
+                    self.stop_admission()
+                else:
+                    self.deadline = (
+                        time.monotonic() + self.panel["timeout_minutes"] * 60
+                    )
         if self.panel["admission"] == "stopped":
             # Each start owns its preparation process until it has killed and
             # reaped the group. Keep the panel lock until those starts return.
@@ -786,7 +998,9 @@ def recover(
     panel = coordinator.panel
     if panel.get("admission") in ("preparing", "stopped"):
         coordinator.stop_admission()
-        for member in panel["members"]:
+        for member in _preparing_members(panel):
+            if member["status"] == "answered":
+                continue
             saved = None
             if member["run"]:
                 core = Core(env)
@@ -812,10 +1026,17 @@ def recover(
         if member["status"] in (*record.UNFINISHED, "pending"):
             if member["run"]:
                 members.append(member)
+            elif member.get(
+                "unstarted", member["status"] == "pending" and not member["attempts"]
+            ):
+                member.update(
+                    status="not started",
+                    reason="the panel ended before this member started",
+                )
             else:
                 member.update(
                     status="failed",
-                    reason=("the panel ended before this member's run started"),
+                    reason="the panel ended without saving this member's run id",
                 )
     panel.update(
         status="running",
@@ -992,56 +1213,88 @@ def retry(
     timeout_minutes: float,
     core_factory: CoreFactory = Core,
     stop: threading.Event | None = None,
+    spacing: float = START_SPACING,
     poll_seconds: float = POLL_SECONDS,
     err: TextIO | None = None,
 ) -> Outcome:
-    """Replace one failed answer while the caller holds the panel's lifetime lock."""
+    """Retry one member or all known unstarted members under the panel lock."""
     coordinator = _Coordinator(panel_id, env, core_factory, stop, poll_seconds, err)
     panel = coordinator.panel
-    try:
-        n = int(number)
-    except ValueError:
-        n = 0
-    member = next((m for m in panel["members"] if m["n"] == n), None)
-    if member is None:
-        raise MemberMissingError(f"panel {panel_id} has no member {number}")
-    if panel.get("admission") in ("preparing", "stopped"):
-        raise RetryRefused("worktree preparation stopped admission for this batch")
-    if member["status"] not in (
-        "failed",
-        "stalled",
-        "timed out",
-        "interrupted",
-        "not started",
+    batch = number == "unstarted"
+    eligible = unstarted(panel, env)
+    eligible_numbers = {member["n"] for member in eligible}
+    if batch:
+        targets = eligible
+        if not targets:
+            raise RetryRefused(f"panel {panel_id} has no known unstarted member")
+    else:
+        try:
+            n = int(number)
+        except ValueError:
+            n = 0
+        member = next((m for m in panel["members"] if m["n"] == n), None)
+        if member is None:
+            raise MemberMissingError(f"panel {panel_id} has no member {number}")
+        if member["status"] not in (
+            "failed",
+            "stalled",
+            "timed out",
+            "interrupted",
+            "not started",
+        ):
+            raise RetryRefused(f"member {n} is {member['status']}")
+        targets = [member]
+    if panel.get("admission") in ("preparing", "stopped") and any(
+        member["n"] not in eligible_numbers for member in targets
     ):
-        raise RetryRefused(f"member {n} is {member['status']}")
-    _pin_base(coordinator)
-    old_run = member["run"]
-    if old_run:
-        result = _close_run(panel, member, old_run, env, core_factory, coordinator.err)
-        member.update(closed=result["closed"], close_error=result["close_error"])
-        record.save(panel, env)
-        if not result["closed"]:
+        raise RetryRefused("worktree preparation stopped admission for this batch")
+    core = Core(env)
+    if panel.get("question_only"):
+        checkout, base = source.checkout(core, initialize=False)
+        if str(checkout) != panel["dir"] or base is None:
             raise RetryRefused(
-                f"cannot close old run {old_run}: {result['close_error']}"
+                f"the saved question-only checkout {panel['dir']} is missing"
             )
-    member["attempts"].append(
-        {"kind": "retry", "at": time.time(), "exit": None, "run": old_run}
-    )
+    check_trust(core, panel["dir"], targets)
+    _pin_base(coordinator)
+    for member in targets:
+        old_run = member["run"]
+        if old_run:
+            result = _close_run(
+                panel, member, old_run, env, core_factory, coordinator.err
+            )
+            member.update(closed=result["closed"], close_error=result["close_error"])
+            record.save(panel, env)
+            if not result["closed"]:
+                raise RetryRefused(
+                    f"cannot close old run {old_run}: {result['close_error']}"
+                )
+    for member in targets:
+        member["attempts"].append(
+            {"kind": "retry", "at": time.time(), "exit": None, "run": member["run"]}
+        )
+        member.pop("trust_root", None)
+        member.update(
+            status="pending",
+            run=None,
+            speed=None,
+            exit=None,
+            reason=None,
+            reply=None,
+            bytes=0,
+            changed=[],
+            seconds=None,
+            closed=False,
+            close_error=None,
+            unstarted=member["n"] in eligible_numbers,
+        )
     coordinator.retrying = True
-    member.update(
-        status="pending",
-        run=None,
-        speed=None,
-        exit=None,
-        reason=None,
-        reply=None,
-        bytes=0,
-        changed=[],
-        seconds=None,
-        closed=False,
-        close_error=None,
-    )
+    if panel.get("admission") == "stopped":
+        # A numbered retry can leave legacy peers whose proof depends on this gate.
+        for member in eligible:
+            member["unstarted"] = True
+        panel.pop("admission")
+        panel.pop("admission_members", None)
     panel.update(
         status="running",
         ended_at=None,
@@ -1050,7 +1303,7 @@ def retry(
         timeout_minutes=timeout_minutes,
     )
     coordinator.persist(summary=True)
-    outcome = coordinator.drive([member], False, 0.0)
+    outcome = coordinator.drive(targets, False, spacing if batch else 0.0)
     outcome.panel.update(
         status="done"
         if all(m["status"] == "answered" for m in outcome.panel["members"])

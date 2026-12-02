@@ -28,6 +28,9 @@ do not add a subagent the owner did not pick.
 Before starting, post one visible line to the owner naming the members
 and their efforts, whatever the dry run returns. Add `--dry-run` to the
 start command to resolve members and efforts without starting any run.
+Preview and start both refuse an untrusted Codex source (exit 69), name
+the affected members and print an `owner:` line before any model starts.
+Follow that line; ask the owner before changing the member set.
 
 ## Question and start
 
@@ -54,15 +57,21 @@ timeout or cancellation during preparation stops admission permanently:
 no member starts, the panel is incomplete with exit 79, failing members
 are failed and unlaunched members are not started. The records and worktrees
 are kept. Inspect the named logs and use the printed fresh `emb panel`
-invocation to retry the batch; a single-member `--retry` is refused for
-that batch. Closing its runs removes their worktrees when no worker turn
-started.
+invocation to retry the batch. A Codex trust refusal gives the owner action
+and a retry command for the saved panel. Closing these runs removes their
+worktrees when no worker turn started.
 
 Start the panel:
 
 ```bash
 emb panel --question-file <file> --dir <repo> --claim <id> [--member W]...
 ```
+
+For a self-contained question, use `--question-only` instead of `--dir`;
+the panel supplies no repository files or read paths. The first start
+creates the Ember-managed empty checkout. If Codex asks for trust, the
+owner grants it for that exact checkout through Codex once. Later
+question-only panels use the same checkout.
 
 Keep the panel id from the first line with the claim id. Each member's
 completion line arrives on standard error when it ends, while other members
@@ -130,6 +139,11 @@ now. Recovery starts no new member and cannot collect a member without a
 saved run id; follow the status action when no such id is known. Run
 recovery in the background and read the updated summary before comparing.
 Exit 75 on recovery: follow `next:`.
+
+If trust was lost during a saved panel, report the grouped trust refusal
+and its `owner:` action. After the owner restores trust, use
+`emb panel --retry <id> unstarted` once to start only members that never
+launched. Read the updated summary and keep the earlier answers.
 
 Member turns may still run after the panel stops waiting. Close one with
 `emb run --close <run> --force` only on the owner's go-ahead for that run.

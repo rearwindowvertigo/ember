@@ -602,11 +602,11 @@ def test_no_run_recovery_reconciles_and_persists(h: Harness) -> None:
         h.recover()
     data = h.panel()
     assert data["exit"] == 83 and data["status"] == "done"
-    assert all(m["status"] == "failed" for m in data["members"])
-    assert all(
-        m["reason"] == "the panel ended before this member's run started"
-        for m in data["members"]
-    )
+    unknown, unstarted = data["members"]
+    assert unknown["status"] == "failed"
+    assert unknown["reason"] == "the panel ended without saving this member's run id"
+    assert unstarted["status"] == "not started"
+    assert unstarted["reason"] == "the panel ended before this member started"
     assert "Status: failed" in (record.folder(h.id, h.env) / "summary.md").read_text()
     assert not h.threads
 
@@ -647,7 +647,10 @@ def test_pending_member_in_crashed_panel_is_never_started(h: Harness) -> None:
     with record.hold(h.id, h.env):
         record.save(data, h.env)
     outcome = h.recover()
-    assert [m["status"] for m in outcome.panel["members"]] == ["answered", "failed"]
+    assert [m["status"] for m in outcome.panel["members"]] == [
+        "answered",
+        "not started",
+    ]
     assert not h.drivers["opencode"].commands
 
 

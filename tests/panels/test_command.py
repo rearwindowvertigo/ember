@@ -5,7 +5,7 @@ import signal
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -14,9 +14,11 @@ import pytest
 
 from ember import choices, paths, tmux
 from ember.cli import build_parser
-from ember.panels import brief, command, members, record
+from ember.engines import LaunchSpec
+from ember.engines.codex import CodexDriver, codex_home
+from ember.panels import brief, command, members, record, run
 from ember.runs import record as runs
-from ember.runs.core import Core
+from ember.runs.core import Core, StartOptions
 from runs.stub_engine import (  # pyrefly: ignore[missing-import]
     StubDriver,
     engine_cache,
@@ -154,6 +156,9 @@ def actions(err: str) -> list[str]:
         ["--status", "--dir", "."],
         ["--status", "--claim", "x"],
         ["--status", "--read", "."],
+        ["--status", "--question-only"],
+        ["--question-file", "x", "--question-only", "--dir", "."],
+        ["--question-file", "x", "--question-only", "--read", "."],
     ],
 )
 def test_usage_before_inputs(h: Harness, options: list[str]) -> None:
@@ -311,6 +316,483 @@ def test_dry_run_validates_without_launch_or_storage(h: Harness, as_json: bool) 
             "member 2 claude:opus · medium · option",
         ]
     h.no_runs()
+
+
+@pytest.mark.parametrize("selection", ["explicit", "saved", "linked"])
+def test_untrusted_panel_refuses_before_any_member_starts(
+    h: Harness, selection: str
+) -> None:
+    root = h.repo
+    options = [
+        "--member",
+        "claude:x",
+        "--member",
+        "codex:gpt-5",
+        "--member",
+        "opencode:openrouter/x/y",
+        "--member",
+        "codex:other",
+    ]
+    if selection == "linked":
+        h.repo = h.tmp / "linked checkout"
+        git(root, "worktree", "add", "--detach", str(h.repo), env=h.env)
+    elif selection == "saved":
+        choices.set_settings(
+            {"panel.members": ["claude:opus", "codex:gpt-5"]}, env=h.env
+        )
+        options = []
+    assert h.start(*options, "--dry-run")[0] == 0
+    config = codex_home(h.env) / "config.toml"
+    other = h.repo if selection == "linked" else root.parent
+    other_trust = f"[projects.{json.dumps(str(other))}]\ntrust_level = 'trusted'\n"
+    config.write_text(other_trust)
+    before = paths.worktrees_dir(h.env)
+    for mode in ([], ["--dry-run"]):
+        code, out, err = h.start(*options, *mode, "--json")
+        assert code == 69, err
+        result = json.loads(out)
+        assert result["status"] == "blocked" and "panel" not in result
+        assert result["exit"] == 69 and result["dir"] == str(h.repo)
+        (blocker,) = result["blockers"]
+        assert blocker["kind"] == "codex_trust" and blocker["dir"] == str(root)
+        assert blocker["members"] == [
+            {"n": 2, "engine": "codex", "model": "gpt-5"},
+            *(
+                []
+                if selection == "saved"
+                else [{"n": 4, "engine": "codex", "model": "other"}]
+            ),
+        ]
+        assert err.count("Codex does not trust") == 1
+        assert (
+            actions(err)
+            == [f"owner: run codex in {root} once and choose to trust the folder"]
+            == [result["next"]]
+        )
+        assert not before.exists()
+        assert config.read_text() == other_trust
+        h.no_runs()
+    assert h.start("--member", "claude:opus", "--dry-run")[0] == 0
+
+
+def test_question_only_panels_reuse_one_empty_checkout_and_approval(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(h.tmp)
+    h.env["XDG_DATA_HOME"] = str(h.tmp / "data")
+    h.env["CODEX_HOME"] = str(h.tmp / "alternate codex home")
+    config = codex_home(h.env) / "config.toml"
+    config.parent.mkdir()
+    checkout = paths.data_dir(h.env) / "panel-input"
+    options = [
+        "--question-only",
+        "--member",
+        "claude:x",
+        "--member",
+        "codex:x",
+        "--json",
+    ]
+    choices.set_settings({"sandbox.read": [str(h.repo)]}, env=h.env)
+
+    def invoke(question: Path, *extra: str) -> tuple[int, dict[str, Any], str]:
+        code, out, err = h.invoke("--question-file", str(question), *options, *extra)
+        return code, json.loads(out), err
+
+    code, preview, err = invoke(h.question, "--dry-run")
+    assert code == 69 and preview["dir"] == str(checkout)
+    assert "without --dry-run" in err
+    assert not checkout.parent.exists()
+    code, result, err = invoke(h.question)
+    assert code == 69 and result["blockers"][0]["dir"] == str(checkout)
+    assert "without --dry-run" not in err
+    assert not config.exists()
+    h.no_runs()
+    assert checkout.stat().st_mode & 0o777 == 0o700
+    base = git(checkout, "rev-parse", "HEAD", env=h.env)
+    assert git(checkout, "ls-tree", "HEAD", env=h.env) == ""
+
+    trust = f"[projects.{json.dumps(str(checkout))}]\ntrust_level = 'trusted'\n"
+    config.write_text(trust)
+    ids = []
+    for number in (1, 2):
+        question = h.tmp / f"question {number}.md"
+        text = f"Self-contained question {number}.\n"
+        question.write_text(text)
+        code, preview, err = invoke(question, "--dry-run")
+        assert code == 0 and preview["dir"] == str(checkout), err
+        code, result, err = invoke(question)
+        assert code == 0, err
+        ids.append(result["panel"])
+        panel = record.load(result["panel"], h.env)
+        assert panel["question_only"] and panel["base"] == base
+        folder = record.folder(result["panel"], h.env)
+        assert (folder / record.QUESTION_NAME).read_text() == text
+        assert (
+            "No repository files are supplied"
+            in (folder / record.BRIEF_NAME).read_text()
+        )
+        for member in panel["members"]:
+            assert member["status"] == "answered"
+            saved = runs.load(member["run"], h.env)
+            assert saved.base == base and saved.repo == str(checkout)
+            assert saved.read_effective == () and saved.status == runs.CLOSED
+    assert ids[0] != ids[1]
+    assert list(checkout.iterdir()) == [checkout / ".git"]
+    assert config.read_text() == trust
+    assert h.start("--member", "codex:x", "--dry-run")[0] == 69
+    assert sum("new-session" in args for args in tmux_log(h.tmp)) == 4
+
+
+def test_question_only_does_not_adopt_a_symlink_to_a_repository(h: Harness) -> None:
+    data = paths.data_dir(h.env)
+    data.mkdir(parents=True, mode=0o700)
+    checkout = data / "panel-input"
+    checkout.symlink_to(h.repo, target_is_directory=True)
+    code, _, err = h.invoke(
+        "--question-file", str(h.question), "--question-only", "--member", "codex:x"
+    )
+    assert code == 69 and "not a private empty checkout" in err
+    assert checkout.is_symlink()
+    h.no_runs()
+
+
+@pytest.mark.parametrize("after_run_id", [False, True])
+def test_late_trust_refusal_retries_only_members_without_sessions(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, after_run_id: bool
+) -> None:
+    config = codex_home(h.env) / "config.toml"
+    original_trust = config.read_text()
+    answered = threading.Event()
+    finish = run._Coordinator.finish_job
+    start = Core.start
+    codex_command = h.drivers["codex"].command
+    revoke = True
+
+    def mark_answer(coordinator: run._Coordinator, job: run._Job) -> None:
+        finish(coordinator, job)
+        if job.member["engine"] == "claude" and job.member["status"] == "answered":
+            answered.set()
+
+    def revoke_before_run(core: Core, options: StartOptions) -> int:
+        if revoke and options.engine == "codex":
+            assert answered.wait(10)
+            config.unlink(missing_ok=True)
+        return start(core, options)
+
+    def revoke_before_session(saved: runs.Run, message: str) -> LaunchSpec:
+        if revoke:
+            assert answered.wait(10)
+            config.unlink(missing_ok=True)
+        CodexDriver(h.env).check_trust(h.repo, h.env)
+        return codex_command(saved, message)
+
+    monkeypatch.setattr(run._Coordinator, "finish_job", mark_answer)
+    if after_run_id:
+        monkeypatch.setattr(h.drivers["codex"], "command", revoke_before_session)
+    else:
+        monkeypatch.setattr(Core, "start", revoke_before_run)
+    options = ["--member", "claude:x", "--member", "codex:x", "--member", "codex:y"]
+    assert h.start(*options, "--dry-run")[0] == 0
+    code, out, err = h.start(*options, "--json")
+    assert code == 83, err
+    result = json.loads(out)
+    panel_id = result["panel"]
+    (blocker,) = result["blockers"]
+    assert [member["n"] for member in blocker["members"]] == [2, 3]
+    assert sum("new-session" in args for args in tmux_log(h.tmp)) == 1
+    assert result["next"].endswith(f"then run emb panel --retry {panel_id} unstarted")
+    assert actions(err) == [result["next"]]
+    before = record.load(panel_id, h.env)
+    assert before["members"][0]["status"] == "answered"
+    assert any(member["run"] for member in before["members"][1:]) == after_run_id
+    code, out, _ = h.invoke("--status", panel_id, "--json")
+    assert code == 0 and json.loads(out)["blockers"] == [blocker]
+    code, out, _ = h.invoke("--retry", panel_id, "unstarted", "--json")
+    assert code == 69 and json.loads(out)["blockers"] == [blocker]
+    assert record.load(panel_id, h.env) == before
+
+    revoke = False
+    config.write_text(original_trust)
+    code, out, err = h.invoke("--retry", panel_id, "unstarted", "--json")
+    assert code == 0, err
+    assert "blockers" not in json.loads(out)
+    after = record.load(panel_id, h.env)
+    assert before["members"][0] == after["members"][0]
+    assert before["base"] == after["base"]
+    for member in after["members"][1:]:
+        assert member["status"] == "answered"
+        assert [attempt["kind"] for attempt in member["attempts"]] == ["start", "retry"]
+    assert sum("new-session" in args for args in tmux_log(h.tmp)) == 3
+    assert h.invoke("--retry", panel_id, "unstarted")[0] == 75
+
+
+@pytest.mark.parametrize("history", ["current", "legacy null", "legacy omitted"])
+def test_batch_retry_rejects_unrecorded_launch_before_a_trust_failure(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, history: str
+) -> None:
+    announcing, release, stop = threading.Event(), threading.Event(), threading.Event()
+    say = Core._say
+
+    def delay_id(core: Core, text: str) -> None:
+        if text.startswith("run codex-"):
+            announcing.set()
+            assert release.wait(20)
+        say(core, text)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(Core, "_say", delay_id)
+        future = pool.submit(h.start, "--member", "codex:x", "--json", stop=stop)
+        try:
+            assert announcing.wait(20)
+            stop.set()
+            code, out, err = future.result(20)
+        finally:
+            release.set()
+        assert code == 74, err
+    h.join()
+    panel_id = json.loads(out)["panel"]
+    member = record.load(panel_id, h.env)["members"][0]
+    assert member["status"] == "interrupted" and member["run"] is None
+    assert sum("new-session" in args for args in tmux_log(h.tmp)) == 1
+
+    config = codex_home(h.env) / "config.toml"
+    trust = config.read_text()
+    start = Core.start
+
+    def revoke_before_start(core: Core, options: StartOptions) -> int:
+        config.unlink()
+        return start(core, options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Core, "start", revoke_before_start)
+        code, out, err = h.invoke("--retry", panel_id, "1", "--json")
+    assert code == 83, err
+    result = json.loads(out)
+    assert result["members"][0]["exit"] == 69
+    assert f"emb panel --retry {panel_id} unstarted" not in result["next"]
+    saved = record.load(panel_id, h.env)
+    member = saved["members"][0]
+    assert member["attempts"][0]["exit"] is None
+    assert member["attempts"][1]["run"] is None
+    if history != "current":
+        member.pop("unstarted")
+        member.pop("trust_root")
+        if history == "legacy omitted":
+            member["attempts"][1].pop("run")
+        record.save(saved, h.env)
+    config.write_text(trust)
+    assert h.invoke("--retry", panel_id, "unstarted", "--json")[0] == 75
+    assert record.load(panel_id, h.env) == saved
+    assert sum("new-session" in args for args in tmux_log(h.tmp)) == 1
+
+
+@pytest.mark.parametrize("collect_first", [False, True])
+def test_batch_retry_resumes_a_member_queued_before_interruption(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, collect_first: bool
+) -> None:
+    code, out, err = h.start("--member", "claude:x", "--json")
+    assert code == 0, err
+    panel_id = json.loads(out)["panel"]
+    saved = record.load(panel_id, h.env)
+    peer = members.Member("codex", "x", None, "option").entry(2)
+    peer["status"] = "not started"
+    saved["members"].append(peer)
+    record.save(saved, h.env)
+
+    def stop_before_dispatch(
+        coordinator: run._Coordinator,
+        members: Sequence[dict[str, Any]],
+        recovering: bool,
+        spacing: float,
+    ) -> run.Outcome:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run._Coordinator, "drive", stop_before_dispatch)
+        with pytest.raises(KeyboardInterrupt):
+            h.invoke("--retry", panel_id, "unstarted")
+
+    pending = record.load(panel_id, h.env)["members"][1]
+    assert pending["status"] == "pending" and pending["run"] is None
+    assert pending["attempts"][-1]["exit"] is None
+    if collect_first:
+        assert h.invoke("--recover", panel_id)[0] == 75
+        assert record.load(panel_id, h.env)["members"][1]["status"] == "not started"
+    assert sum("new-session" in args for args in tmux_log(h.tmp)) == 1
+
+    code, _, err = h.invoke("--retry", panel_id, "unstarted")
+    assert code == 0, err
+    answered, retried = record.load(panel_id, h.env)["members"]
+    assert answered == saved["members"][0] and retried["status"] == "answered"
+    assert sum("new-session" in args for args in tmux_log(h.tmp)) == 2
+
+
+def test_trust_lost_during_preparation_keeps_batch_unstarted(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    choices.set_settings({"worktree.prepare": {str(h.repo): "true"}}, env=h.env)
+    config = codex_home(h.env) / "config.toml"
+    trust = config.read_text()
+    codex_command = h.drivers["codex"].command
+    revoke = True
+
+    def trust_during_launch(saved: runs.Run, message: str) -> LaunchSpec:
+        if revoke:
+            config.unlink()
+        CodexDriver(h.env).check_trust(h.repo, h.env)
+        return codex_command(saved, message)
+
+    monkeypatch.setattr(h.drivers["codex"], "command", trust_during_launch)
+    code, out, err = h.start("--member", "claude:x", "--member", "codex:x", "--json")
+    assert code == 79, err
+    result = json.loads(out)
+    panel_id = result["panel"]
+    assert result["next"].endswith(f"then run emb panel --retry {panel_id} unstarted")
+    assert not any("new-session" in args for args in tmux_log(h.tmp))
+    config.write_text(trust)
+    assert h.invoke("--retry", panel_id, "unstarted")[0] == 79
+    assert not any("new-session" in args for args in tmux_log(h.tmp))
+    revoke = False
+    config.write_text(trust)
+    code, out, err = h.invoke("--retry", panel_id, "unstarted", "--json")
+    assert code == 0, err
+    assert [member["status"] for member in json.loads(out)["members"]] == [
+        "answered",
+        "answered",
+    ]
+
+
+@pytest.mark.parametrize("selector, legacy_exit", [("unstarted", 71), ("2", 69)])
+def test_retry_recognizes_a_legacy_prepared_batch_stopped_by_trust(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, selector: str, legacy_exit: int
+) -> None:
+    choices.set_settings({"worktree.prepare": {str(h.repo): "true"}}, env=h.env)
+    config = codex_home(h.env) / "config.toml"
+    trust = config.read_text()
+    claude_ready = threading.Event()
+    admit = run._Coordinator.admit
+
+    def prepared(coordinator: run._Coordinator, job: run._Job) -> None:
+        if job.member["engine"] == "claude":
+            claude_ready.set()
+        admit(coordinator, job)
+
+    def deny_prepared_codex(saved: runs.Run, message: str) -> LaunchSpec:
+        assert claude_ready.wait(20)
+        config.unlink()
+        CodexDriver(h.env).check_trust(h.repo, h.env)
+        raise AssertionError("the untrusted checkout was admitted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run._Coordinator, "admit", prepared)
+        patch.setattr(h.drivers["codex"], "command", deny_prepared_codex)
+        code, out, err = h.start(
+            "--member", "claude:x", "--member", "codex:x", "--json"
+        )
+    assert code == 79, err
+    assert not any("new-session" in args for args in tmux_log(h.tmp))
+    panel_id = json.loads(out)["panel"]
+    saved = record.load(panel_id, h.env)
+    original_base = saved["base"]
+    original_question = h.question.read_text().strip()
+    del saved["admission_members"]
+    for member in saved["members"]:
+        del member["unstarted"]
+        prepared_run = runs.load(member["run"], h.env)
+        assert prepared_run.turn == 0 and prepared_run.preparation is not None
+        assert prepared_run.parent is not None
+        changes: dict[str, Any] = {
+            "parent": {**prepared_run.parent, "pid": prepared_run.parent["pid"] + 1}
+        }
+        if member["engine"] == "codex":
+            del member["trust_root"]
+            reason = (
+                f"{prepared_run.id}: {member['reason']}"
+                if legacy_exit == 71
+                else "trust was revoked during preparation"
+            )
+            member.update(exit=79, reason=reason)
+            member["attempts"][-1]["exit"] = legacy_exit
+            changes.update(
+                last_exit=legacy_exit,
+                last_variant="starting" if legacy_exit == 71 else "trust",
+                last_reason=reason,
+            )
+        runs.update(prepared_run, changes)
+    record.save(saved, h.env)
+    code, out, err = h.invoke("--recover", panel_id, "--json")
+    assert code == 79, err
+    result = json.loads(out)
+    assert result["blockers"][0]["dir"] == str(h.repo)
+    assert result["next"].endswith(f"then run emb panel --retry {panel_id} unstarted")
+    assert h.invoke("--retry", panel_id, selector)[0] == 69
+    assert not any("new-session" in args for args in tmux_log(h.tmp))
+
+    config.write_text(trust)
+    git(h.repo, "commit", "--allow-empty", "-m", "Move HEAD", env=h.env)
+    h.question.write_text("A new question")
+    code, _, err = h.invoke("--retry", panel_id, selector)
+    if selector == "2":
+        assert code == 83, err
+        assert sum("new-session" in args for args in tmux_log(h.tmp)) == 1
+        code, _, err = h.invoke("--retry", panel_id, "unstarted")
+    assert code == 0, err
+    for member in record.load(panel_id, h.env)["members"]:
+        assert member["status"] == "answered"
+        new = runs.load(member["run"], h.env)
+        assert new.base == original_base
+        assert original_question in (new.folder / runs.BRIEF_NAME).read_text()
+    assert sum("new-session" in args for args in tmux_log(h.tmp)) == 2
+
+
+def test_trust_lost_at_prepared_batch_release_starts_no_sessions(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    choices.set_settings({"worktree.prepare": {str(h.repo): "true"}}, env=h.env)
+    config = codex_home(h.env) / "config.toml"
+    trust = config.read_text()
+    save = record.save
+    revoke = True
+
+    def save_panel(panel: dict[str, Any], env: Mapping[str, str] | None) -> None:
+        save(panel, env)
+        if revoke and panel.get("admission") == "admitted":
+            config.unlink(missing_ok=True)
+
+    monkeypatch.setattr(record, "save", save_panel)
+    code, out, err = h.start(
+        "--member", "claude:x", "--member", "codex:x", "--member", "codex:y", "--json"
+    )
+    assert code == 79, err
+    assert not any("new-session" in args for args in tmux_log(h.tmp))
+    result = json.loads(out)
+    panel_id = result["panel"]
+    (blocker,) = result["blockers"]
+    assert blocker["dir"] == str(h.repo)
+    assert [member["n"] for member in blocker["members"]] == [2, 3]
+    assert actions(err) == [result["next"]]
+    assert result["next"].endswith(f"then run emb panel --retry {panel_id} unstarted")
+    saved = record.load(panel_id, h.env)
+    assert saved["admission"] == "stopped" and saved["admission_members"] == [1, 2, 3]
+    assert [
+        (member["status"], member["exit"], member["attempts"][-1]["exit"])
+        for member in saved["members"]
+    ] == [("not started", None, 79), ("failed", 69, 69), ("failed", 69, 69)]
+    for member in saved["members"]:
+        prepared = runs.load(member["run"], h.env)
+        assert prepared.turn == 0 and prepared.preparation is not None
+        assert prepared.preparation["state"] == "ok"
+        assert prepared.last_exit == member["attempts"][-1]["exit"]
+
+    revoke = False
+    config.write_text(trust)
+    code, out, err = h.invoke("--retry", panel_id, "unstarted", "--json")
+    assert code == 0, err
+    result = json.loads(out)
+    assert "blockers" not in result
+    assert all(member["status"] == "answered" for member in result["members"])
+    assert record.load(panel_id, h.env)["base"] == saved["base"]
+    assert sum("new-session" in args for args in tmux_log(h.tmp)) == 3
 
 
 @pytest.mark.parametrize("tool", ["git", "tmux"])
@@ -542,7 +1024,7 @@ def test_recovery_busy_and_no_runs(h: Harness) -> None:
     assert actions(err) == [f"next: emb panel --status {panel_id}"]
     panel = record.load(panel_id, h.env)
     assert panel["status"] == "done" and panel["exit"] == 83
-    assert panel["members"][0]["status"] == "failed"
+    assert panel["members"][0]["status"] == "not started"
     assert (
         "the panel ended before"
         in (record.folder(panel_id, h.env) / "summary.md").read_text()

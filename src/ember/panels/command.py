@@ -22,10 +22,10 @@ from typing import Any, TextIO
 
 from ember import choices, db, paths
 from ember.gapcheck.command import GIT_LOCATION
-from ember.panels import brief, members, record, run
+from ember.panels import brief, members, record, run, source
 from ember.runs import exits
 from ember.runs import record as runs
-from ember.runs.core import STALL_MINUTES, Core
+from ember.runs.core import STALL_MINUTES, Core, RunError
 
 SOME_FAILED = 83
 TIMEOUT_MINUTES = 30.0
@@ -60,8 +60,14 @@ def _usage(args: argparse.Namespace) -> str:
         or args.claim is not None
         or args.read
         or args.dry_run
+        or args.question_only
     ):
-        problem = "--dir, --member, --claim, --read and --dry-run need --question-file"
+        problem = (
+            "--dir, --member, --claim, --read, --dry-run and --question-only "
+            "need --question-file"
+        )
+    elif args.question_only and (args.dir is not None or args.read):
+        problem = "--question-only cannot be used with --dir or --read"
     elif (args.stall is not None or args.timeout is not None) and (
         modes[0] in ("status", "close") or args.dry_run
     ):
@@ -128,7 +134,8 @@ def _checkout(directory: str | None, question: Path, env: Mapping[str, str]) -> 
         raise CommandError(
             exits.NOT_A_CHECKOUT,
             f"not a git checkout: {folder}",
-            f"next: {command} --dir <a folder in the checkout>",
+            f"next: {command} --dir <a folder in the checkout>, "
+            "or use --question-only for a self-contained question",
         )
     return result.stdout.strip()
 
@@ -165,7 +172,7 @@ def _dry_run(
     out: TextIO,
     answers: Mapping[str, Mapping[str, Any]],
 ) -> None:
-    """Print resolved members without allocating records or checking launch tools.
+    """Print admitted members without allocating launch records.
 
     A Codex member's `speed` is the one a start gets from the settings now.
     """
@@ -209,13 +216,19 @@ def _fresh_panel(panel: Mapping[str, Any], summary: Path) -> str:
         "panel",
         "--question-file",
         str(summary.parent / record.QUESTION_NAME),
-        "--dir",
-        panel["dir"],
-        "--stall",
-        str(panel["stall_minutes"]),
-        "--timeout",
-        str(panel["timeout_minutes"]),
     ]
+    if panel.get("question_only"):
+        argv.append("--question-only")
+    else:
+        argv.extend(("--dir", panel["dir"]))
+    argv.extend(
+        (
+            "--stall",
+            str(panel["stall_minutes"]),
+            "--timeout",
+            str(panel["timeout_minutes"]),
+        )
+    )
     for member in panel["members"]:
         value = f"{member['engine']}:{member['model']}"
         if member["effort"] is not None:
@@ -228,8 +241,74 @@ def _fresh_panel(panel: Mapping[str, Any], summary: Path) -> str:
     return shlex.join(argv)
 
 
-def _next(panel: Mapping[str, Any], summary: Path) -> str:
+def _trust_block(root: str, affected: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Describe one trust refusal and every member it affects."""
+    return {
+        "kind": "codex_trust",
+        "dir": root,
+        "message": f"Codex does not trust {root}",
+        "members": [
+            {key: member[key] for key in ("n", "engine", "model")}
+            for member in affected
+        ],
+    }
+
+
+def _trust_blocks(
+    panel: Mapping[str, Any], env: Mapping[str, str]
+) -> list[dict[str, Any]]:
+    """Group recorded failures that share the same trust requirement."""
+    by_root: dict[str, list[Mapping[str, Any]]] = {}
+    for member in panel["members"]:
+        if root := run.trust_root(member, env):
+            by_root.setdefault(root, []).append(member)
+    return [_trust_block(root, affected) for root, affected in by_root.items()]
+
+
+def _trust_action(
+    blockers: Sequence[Mapping[str, Any]],
+    *,
+    planned: bool = False,
+    retry: str | None = None,
+) -> str:
+    """Give the owner one trust action and the command that can follow it."""
+    root = blockers[0]["dir"]
+    if planned:
+        line = (
+            "owner: repeat the question-only command without --dry-run to create "
+            f"{root}, then run codex there once and choose to trust the folder"
+        )
+    elif len(blockers) == 1:
+        line = exits.line(exits.UNAVAILABLE, "trust", dir=root) or ""
+    else:
+        line = "owner: run codex once in each named folder and choose to trust it"
+    return f"{line}; then run {retry}" if retry else line
+
+
+def _print_trust_blocks(blockers: Sequence[Mapping[str, Any]], err: TextIO) -> None:
+    """Print one message per folder, with member numbers and models."""
+    for blocker in blockers:
+        names = ", ".join(
+            f"{member['n']} ({member['engine']}:{member['model']})"
+            for member in blocker["members"]
+        )
+        print(f"emb panel: {blocker['message']}; affected members: {names}", file=err)
+
+
+def _next(
+    panel: Mapping[str, Any],
+    summary: Path,
+    blockers: Sequence[Mapping[str, Any]],
+    env: Mapping[str, str],
+) -> str:
     """Choose one action for complete answers, failures or unfinished members."""
+    if blockers:
+        retry = (
+            f"emb panel --retry {panel['id']} unstarted"
+            if run.unstarted(panel, env)
+            else None
+        )
+        return _trust_action(blockers, retry=retry)
     if panel.get("admission") in ("preparing", "stopped"):
         logs = [
             path
@@ -275,7 +354,9 @@ def _result(
     """Print the final result and exactly one next action."""
     folder = record.folder(panel["id"], env)
     summary = folder / record.SUMMARY_NAME
-    line = _next(panel, summary)
+    blockers = _trust_blocks(panel, env)
+    line = _next(panel, summary, blockers, env)
+    _print_trust_blocks(blockers, err)
     if as_json:
         result = {key: panel[key] for key in ("status", "exit", "dir", "left_out")}
         result.update(
@@ -288,6 +369,8 @@ def _result(
             ],
             next=line,
         )
+        if blockers:
+            result["blockers"] = blockers
         print(json.dumps(result, indent=2), file=out)
     else:
         _left_out(panel["left_out"], out)
@@ -409,7 +492,10 @@ def _status(
         panel = _load(panel_id, env)
         _progress(panel, env)
         panel["live"] = record.live(panel_id, env)
+        blockers = _trust_blocks(panel, env)
         if as_json:
+            if blockers:
+                panel["blockers"] = blockers
             print(json.dumps(panel, indent=2), file=out)
         else:
             for key, value in panel.items():
@@ -418,6 +504,7 @@ def _status(
                     print(f"{key}: {shown}", file=out)
             for member in panel["members"]:
                 print(_status_member_line(member), file=out)
+            _print_trust_blocks(blockers, err)
         return
     panels, errors = record.list_panels(env)
     for error in errors:
@@ -439,6 +526,8 @@ def _status(
                 if m["status"] in ("starting", "running")
             ],
         )
+        if blockers := _trust_blocks(panel, env):
+            item["blockers"] = blockers
         items.append(item)
         if not as_json:
             question_path = record.folder(panel["id"], env) / record.QUESTION_NAME
@@ -469,7 +558,7 @@ def _prepare(
     env: Mapping[str, str],
     core_factory: run.CoreFactory,
     err: TextIO,
-) -> tuple[Path, str, str, list[str], members.Selection, dict[str, Any]]:
+) -> tuple[Path, str, str, str | None, list[str], members.Selection, dict[str, Any]]:
     """Validate inputs and resolve members before allocating a panel."""
     question_path = Path(args.question_file).expanduser().absolute()
     try:
@@ -482,7 +571,7 @@ def _prepare(
         raise CommandError(
             64, f"the question {question_path} is empty", members.HELP_LINE
         )
-    top = _checkout(args.dir, question_path, env)
+    top = None if args.question_only else _checkout(args.dir, question_path, env)
     read = []
     for value in args.read:
         path = Path(value).expanduser().absolute()
@@ -493,7 +582,25 @@ def _prepare(
     core = core_factory(env, quiet=True)
     selection = members.select(args.member, settings, env, core.load_driver)
     _left_out(selection.left_out, err, "emb panel: ")
-    return question_path, question, top, read, selection, settings
+    if top is None:
+        checkout, base = source.checkout(core, initialize=not args.dry_run)
+        top = str(checkout)
+    else:
+        base = core._git_out(top, "rev-parse", "--verify", "HEAD^{commit}")
+        if not base:
+            raise CommandError(
+                exits.WORKTREE_FAILED,
+                f"{top} has no commit to read",
+                "next: use --dir with a checkout that has a commit, "
+                "or use --question-only",
+            )
+    run.check_trust(
+        core,
+        top,
+        [member.entry(n) for n, member in enumerate(selection.members, 1)],
+        planned=base is None,
+    )
+    return question_path, question, top, base, read, selection, settings
 
 
 def main(
@@ -528,7 +635,7 @@ def main(
         stall = args.stall if args.stall is not None else STALL_MINUTES
         timeout = args.timeout if args.timeout is not None else TIMEOUT_MINUTES
         if mode == "question_file":
-            question_path, question, top, read, selection, settings = _prepare(
+            question_path, question, top, base, read, selection, settings = _prepare(
                 args, environment, core_factory, err
             )
             if args.dry_run:
@@ -547,6 +654,8 @@ def main(
                 timeout_minutes=timeout,
                 members=[m.entry(n) for n, m in enumerate(selection.members, 1)],
                 left_out=selection.left_out,
+                base=base,
+                question_only=args.question_only,
             )
         else:
             panel_id = args.retry[0] if mode == "retry" else getattr(args, mode)
@@ -566,7 +675,12 @@ def main(
                 assert panel is not None
                 try:
                     record.create(
-                        panel, question, brief.text(panel_id, question), environment
+                        panel,
+                        question,
+                        brief.text(
+                            panel_id, question, question_only=args.question_only
+                        ),
+                        environment,
                     )
                 except (OSError, paths.RuntimeDirError) as error:
                     raise CommandError(
@@ -593,6 +707,7 @@ def main(
                     timeout_minutes=timeout,
                     core_factory=core_factory,
                     stop=stop,
+                    spacing=spacing,
                     poll_seconds=poll_seconds,
                     err=err,
                 )
@@ -608,11 +723,38 @@ def main(
                     err=err,
                 )
             return _result(outcome.panel, environment, args.json, out, err)
+    except run.TrustRefused as error:
+        blockers = [_trust_block(error.root, error.members)]
+        retry = (
+            f"emb panel --retry {panel_id} {args.retry[1]}" if mode == "retry" else None
+        )
+        line = _trust_action(blockers, planned=error.planned, retry=retry)
+        _print_trust_blocks(blockers, err)
+        print(line, file=err)
+        if args.json:
+            result = {
+                "status": "blocked",
+                "exit": exits.UNAVAILABLE,
+                "dir": error.checkout,
+                "blockers": blockers,
+                "next": line,
+            }
+            if panel_id is not None:
+                result["panel"] = panel_id
+            print(json.dumps(result, indent=2), file=out)
+        return exits.UNAVAILABLE
     except members.MemberError as error:
         _left_out(error.left_out, err, "emb panel: ")
         code, message, line = error.code, str(error), error.line
     except CommandError as error:
         code, message, line = error.code, str(error), error.line
+    except RunError as error:
+        code, message = error.code, str(error)
+        line = (
+            f"next: emb panel --status {panel_id}"
+            if panel_id and error.code == exits.NOT_A_CHECKOUT
+            else exits.line(error.code, error.variant, **error.context)
+        )
     except record.Busy:
         code = (
             exits.REFUSED if mode in ("recover", "retry", "close") else exits.UNEXPECTED
@@ -630,7 +772,10 @@ def main(
             saved = _load(panel_id, environment)
             if saved.get("admission") in ("preparing", "stopped"):
                 line = _next(
-                    saved, record.folder(panel_id, environment) / record.SUMMARY_NAME
+                    saved,
+                    record.folder(panel_id, environment) / record.SUMMARY_NAME,
+                    _trust_blocks(saved, environment),
+                    environment,
                 )
     except (record.LockError, paths.RuntimeDirError) as error:
         code, message, line = exits.UNAVAILABLE, str(error), exits.line(69, "runtime")

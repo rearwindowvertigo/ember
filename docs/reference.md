@@ -2441,6 +2441,11 @@ resolves omitted effort from a matching set menu row, then the driver's
 default. Stored workers include `effort_frozen: true`; `null` effort denotes
 an engine default. Replacement-worker answers carry the same marker.
 
+If an initial writer or reviewer uses Codex, both `--dry-run` and `--start`
+check Codex's trust for the root identified by the common Git directory.
+An untrusted root exits 69 and names the Codex roles and the owner action
+before creating a flow record or starting the runner.
+
 With `--dry-run` or `--start`, immediately after loading the plan and before
 directory or git checks, each plan `read` path that is a regular file
 (following symlinks) is read as UTF-8. Empty or whitespace-only text
@@ -3552,8 +3557,9 @@ Asks members the same question in parallel read-only `emb run` runs.
 Each run is closed after its answer is read. Ember writes `summary.md`
 with the question, member outcomes and every available answer.
 `--recover` collects unfinished turns without asking the question again.
-`--retry` asks one failed or not-started member again. `--close` closes
-open member runs without force.
+`--retry` asks one failed or not-started member again, or continues all
+known unstarted members in one command. `--close` closes open member runs
+without force.
 
 ### Options
 
@@ -3561,6 +3567,7 @@ open member runs without force.
 |---|---|
 | `--question-file FILE` | Start a panel with the UTF-8 question in `FILE`; it must contain a non-empty line |
 | `--dir DIR` | A folder in the checkout members read; defaults to the current folder; the panel records the checkout top |
+| `--question-only` | Use Ember's empty checkout for a self-contained question |
 | `--member W` | A member as `<engine>:<model>[@<effort>]`; repeatable, replaces the saved member list |
 | `--claim ID` | Resolve saved members with this claim's choices; member runs receive no claim |
 | `--read PATH` | An additional path members may read; repeatable; each path must exist |
@@ -3569,29 +3576,54 @@ open member runs without force.
 | `--dry-run` | Validate inputs and members, print their resolved efforts and sources, and start nothing |
 | `--status [PANEL]` | Print one panel record, or list panels oldest first |
 | `--recover PANEL` | Collect unfinished members under the panel's lifetime lock |
-| `--retry PANEL MEMBER` | Ask one failed or not-started member again, by its printed number |
+| `--retry PANEL MEMBER` | Retry a member by its printed number, or pass `unstarted` to start only members that never launched |
 | `--close PANEL` | Close every open current or retained member run without force |
 | `--json` | Print JSON in every mode |
 
 Exactly one mode is required: `--question-file`, `--status`, `--recover`,
 `--retry` or `--close`.
-`--dir`, `--member`, `--claim`, `--read` and `--dry-run` require
-`--question-file`. `--stall` and `--timeout` apply to a start without
+`--dir`, `--member`, `--claim`, `--read`, `--dry-run` and `--question-only`
+require `--question-file`. `--question-only` cannot be used with `--dir` or
+`--read`. `--stall` and `--timeout` apply to a start without
 `--dry-run`, or to `--recover` or `--retry`. Minutes must be finite and greater than zero.
 Invalid combinations exit 64 with `next: emb panel --help`.
 
-Before a start, Ember reads the question, resolves the checkout, checks that
-each `--read` path exists, reads choices and checks the claim, then selects
-and validates members. A missing path fails this existence check; access
-failures encountered later are reported by the member. Git location
-variables are removed from the environment used by these checks and runs.
-An invalid, gone or unknown claim exits 64 before any member starts.
+Preview and start read the question, resolve the source checkout, check
+that each `--read` path exists, read choices and the claim, and validate
+the selected members and source commit. Access failures encountered later
+are reported by the member. Git location variables are removed from the
+environment used by these checks and runs. An invalid, gone or unknown
+claim exits 64 before any member starts.
 
-Dry run stops after input and member validation. It checks neither tmux nor
-runtime locking, record storage, sandbox readiness or member launch. A
-start then requires tmux, acquires its new panel's lock, creates the record
-and publishes its id. The lock remains held through execution and
-finalization.
+If any selected member uses Codex, preview and start both check trust for
+the exact root identified by the common Git directory, including when
+`--dir` names a linked checkout. A failed check exits 69, names the affected
+members and prints one `owner:` action. No panel record, member run or
+session is created. To explicitly choose a different set, name it with
+`--member`.
+
+Dry run stops after these checks. It does not check tmux, runtime locking,
+record storage, sandbox readiness or member launch. A start requires tmux,
+acquires its new panel's lock, creates the record and publishes its id. The
+lock remains held through execution and finalization.
+
+### Question-only panels
+
+```bash
+emb panel --question-only --question-file question.md
+```
+
+The first start creates `$XDG_DATA_HOME/ember/panel-input` (default
+`~/.local/share/ember/panel-input`), a private Git checkout with an empty
+commit. Preview can show the planned path before the checkout exists and
+does not create it. The question and replies are in the panel's state folder;
+`--question-only` supplies no `--read` or standing `sandbox.read` paths.
+
+If the panel selects Codex and the checkout is not trusted, the first start
+stops after creating the checkout. Open Codex in the path named by the
+`owner:` line and choose to trust it, then repeat the start. Later questions
+use the same checkout and trust entry. Other repositories still require
+their own trust.
 
 ### Members
 
@@ -3658,7 +3690,7 @@ models.
 Each member's `emb run` start appends its effective read paths under
 `## Sources to read` when that heading is absent, as described under
 `emb run`. The shared panel brief is kept separately from those saved run
-briefs.
+briefs. A question-only brief says no repository files are supplied.
 
 ### Running
 
@@ -3678,6 +3710,12 @@ panel invocation. A single-member retry of this batch is refused (75).
 Closing its runs removes owned worktrees with no worker turn, including
 changes left by preparation. Recovery starts no new member.
 
+Ember rechecks Codex trust after preparation, before releasing the first
+member. If trust is lost during preparation or at this check, no member
+session starts. Ember names the trust refusal and gives the owner action
+and the batch retry command. A refusal after release is a member failure;
+completed answers remain in the panel.
+
 Each member runs through its own Core instance in a daemon thread, with
 its own output buffers. Threads start in member order, one second apart
 (`START_SPACING`). Before any member starts, the panel records the source
@@ -3685,9 +3723,9 @@ checkout's `HEAD` as `base`. Every member reads that commit in its own
 detached worktree, with the panel's `read` paths, no claim, no trailers and
 no terminal window. Uncommitted source paths produce read-only start
 warnings; source edits during a turn do not appear in the member's tree.
-The shared brief tells members to read their own working folders. The
-member's model and resolved effort are passed explicitly; single-run menu
-rows do not supply the effort.
+For a repository panel, the shared brief tells members to read their own
+working folders. The member's model and resolved effort are passed
+explicitly; single-run menu rows do not supply the effort.
 
 The coordinator observes stop requests and the deadline at intervals of at
 most one second. `--stall` defaults to 10 minutes per member attempt. A
@@ -3736,7 +3774,8 @@ list holds absolute paths in its own worktree, and the panel exits 83.
 Uncommitted-path start warnings do not populate `changed` or cause exit 83.
 Every member warning is prefixed `WARNING: member <n> (<engine>:<model>): `. Core standard output
 and standard error are appended to `members/<n>.log`; member action lines
-stay in those logs. A persistence failure stops scheduling, preserves
+stay in those logs. The panel also reports Codex trust refusals and their
+owner action in the result. A persistence failure stops scheduling, preserves
 existing artifacts and raises a panel error naming the panel; the command
 reports exit 1 with the panel status action.
 
@@ -3769,8 +3808,10 @@ updates `updated_at` and atomically replaces `panel.json`.
 | `id` | Panel id |
 | `status` | `running`, `done` or `incomplete`; a stopped preparation batch is incomplete; retry requires every member to be answered for `done`, other start and recovery outcomes require no unfinished members |
 | `admission` | Optional preparation admission state: `preparing`, `admitted` or `stopped`; absent when preparation is not configured |
+| `admission_members` | Member numbers in a `preparing` or `stopped` batch, when recorded |
 | `dir` | Absolute checkout top |
 | `base` | Commit every member reads, including retries; null before pinning or in a record without this field |
+| `question_only` | Present and true for a question-only panel |
 | `question_file` | Absolute source question path |
 | `read` | Absolute additional read paths |
 | `claim` | Claim used to select members, or null; not passed to runs |
@@ -3788,6 +3829,8 @@ updates `updated_at` and atomically replaces `panel.json`.
 | `run` | Run id, saved when Core prints it, or null |
 | `speed` | Speed from the member's run record, or null when absent or before the run starts. Panel status JSON includes this field. |
 | `exit`, `reason` | Last attempt's exit and failure reason, or null |
+| `trust_root` | Exact folder Codex refused before launch, when applicable |
+| `unstarted` | True when no attempt has reached session launch; false when a session launch was attempted or launch is uncertain; absent in older records and before the first attempt |
 | `reply`, `bytes` | Reply path or null, and its UTF-8 byte count, initially 0 |
 | `changed` | Changed paths without duplicates, initially empty |
 | `denied_paths` | Retained denials with `path`, `reason`, `allow_path`, `run` and `turn`; absent in older records or empty when none |
@@ -3818,11 +3861,11 @@ every completed member, at finalization and after recovery.
 
 Recovery requires the panel's lifetime lock. It collects members in
 `starting`, `running`, `stalled`, `timed out` or `interrupted`, in parallel
-without start spacing. Pending members left by a crash and unfinished
-members without a saved run id become `failed` with reason
-`the panel ended before this member's run started`; recovery starts no new
-run. Failed and not-started members are not asked again. Runs retained
-only in retry attempts are not recovered.
+without start spacing. When there is no saved run id, members known to
+have never launched become `not started`; other pending or unfinished
+members become `failed` with reason `the panel ended without saving this
+member's run id`. Recovery starts no new run. Runs retained only in retry
+attempts are not recovered.
 
 An already closed run is read without calling `Core.recover`. Its stored
 terminal exit classifies the outcome: a successful nonblank reply is
@@ -3854,22 +3897,30 @@ A failed, stalled, timed-out, interrupted or not-started member can be
 retried. Answered, pending, starting and running members are refused (75).
 An unknown panel or member number exits 65.
 
-A batch whose preparation stopped admission refuses single-member retry
-with exit 75. Inspect the preparation logs and use the printed fresh panel
-invocation to retry every member together.
+A batch whose preparation stopped admission normally requires a fresh
+panel invocation. If Codex trust stopped admission, eligible members can
+be retried from the saved panel by number or with `unstarted`.
+
+`emb panel --retry PANEL unstarted` starts only members known to have
+never launched a session across all attempts. It keeps existing replies,
+uses the saved question and commit, and leaves already started sessions
+to `--recover`. A missing run id or a later pre-launch refusal does not
+resolve an earlier uncertain launch. It exits 75 when there are no eligible
+members. If Codex is still untrusted, retry exits 69 before closing or
+replacing any run.
 
 Before launching, retry closes the member's old run without force, even
 when its record is failed or closed. A refused close exits 75 and names
 that run; no new run starts. Each close result updates `closed` and
 `close_error` and saves the panel. A successful close is followed by a
 `retry` attempt with `at`, `exit` initially null and `run` (the old id, or
-null when no run started). Its exit is filled when the new start returns.
+null when no id was saved). Its exit is filled when the new start returns.
 Existing attempts remain. Records without the optional attempt `run`
 field still load.
 
-Retry starts one read-only run using the saved brief, checkout, engine,
-model, effort and read paths, in a new detached worktree at the panel's
-saved `base`, even if the source checkout's `HEAD` moved. A panel without
+Retry starts a read-only run per selected member using the saved brief,
+checkout, engine, model, effort and read paths, in a new detached worktree
+at the panel's saved `base`, even if the source checkout's `HEAD` moved. A panel without
 `base` first takes a retained member run's base when available, otherwise
 the checkout's current `HEAD`. It waits as a panel start does, including
 stall recovery and the panel deadline. `--stall` and `--timeout` have the
@@ -3881,8 +3932,9 @@ Afterward, retry sets `ended_at` to the current time and rewrites
 `summary.md`. Its panel is `done` only when every member answered,
 otherwise `incomplete`. Start and recovery retain their rule: `done` when
 no member is unfinished, even when a member failed or never started.
-Retry returns the recomputed panel exit: 74 if interrupted, 0 if every
-member answered without changed paths, otherwise 83.
+Retry returns the recomputed panel exit: 79 for stopped preparation, 74
+if interrupted, 0 if every member answered without changed paths,
+otherwise 83.
 
 ### Close
 
@@ -3935,7 +3987,7 @@ Data goes to standard output. Diagnostics go to standard error as
 `emb panel: <message>`. Saved members left out are named there before a
 start or dry-run result. Each failed command prints one `next:` or `owner:`
 line. Member diagnostics stay in their logs except the warnings described
-under Running.
+under Running and the grouped trust refusal.
 
 A start, recovery or retry in text mode first prints `panel <id>` and
 flushes it. In both text and JSON modes, each member's line is printed and
@@ -3972,13 +4024,20 @@ the empty list above stands for those dictionaries. `left_out` contains
 `{"value", "reason"}` entries. `next` contains the same complete action
 line printed on standard error.
 
+An initial trust refusal in preview, start or retry with `--json` prints
+`status: "blocked"`, `exit: 69`, `dir`, `blockers` and `next`, plus `panel`
+for a retry. Each `blockers` entry has `kind: "codex_trust"`, the trust
+folder `dir`, a `message` and the affected `members` (`n`, `engine`,
+`model`). Results and status for an existing panel include `blockers`
+when member attempts recorded trust refusals.
+
 A text dry run prints `checkout <dir>`, then
 `member <n> <engine>:<model> · <effort or default>[ · <speed>] · <source>`
 per member, then the left-out lines. Its JSON object has `dir`, `members`
 and `left_out`. Each member has `n`, `engine`, `model`, `effort`, `speed`
 and `source`. `speed` is the one a start of a Codex member gets from
 `fast.codex` when the dry run is made, and null for another engine.
-A dry run prints no next action.
+A successful dry run prints no next action.
 
 `--status PANEL` prints each top-level record field except `members` and
 `left_out` as `<field>: <value>`, adds `live: true` or `live: false`, then
@@ -4027,6 +4086,7 @@ The result's next action is printed on standard error, including exit zero:
 | Case | Line |
 |---|---|
 | Exit 0 | `next: read <summary>, then compare the answers` |
+| Codex trust refused during launch | `owner:` names the trust folder; when members can be continued, the same line gives `emb panel --retry <id> unstarted` |
 | Exit 83, no unfinished member | `next: read <summary>; report each member that is not answered or changed paths to the owner` |
 | Exit 83 or 74, an unfinished member has a run id | `next: emb panel --recover <id> (collects <k> unfinished members), or read <summary> now and close each open run with emb run --close <run> --force` |
 | Exit 74 without a known unfinished run, or exit 83 with unfinished members but no run ids | `next: emb panel --status <id> and emb run --status; panel recovery cannot collect a member without a saved run id` |
@@ -4042,9 +4102,10 @@ artifacts remain available.
 | 0 | Every member answered and changed nothing, a dry run or status printed, or close left no open runs | The result's next action; none for dry run or status |
 | 1 | Unexpected error, broken panel record, persistence failure, or unreadable settings database | `next: emb panel --status [<id>]`; for the database, `owner: repair or remove the settings database the message names` |
 | 64 | Usage error, empty question, invalid or repeated or ninth member, no member to run, explicit engine off or effort refused, invalid or gone or unknown claim, or unknown panel in status or recovery | `next: emb panel --help`, the member or engine owner action, the claim action, or `next: emb panel --status` |
-| 65 | `--dir` is outside a git checkout, or retry/close names an unknown panel or retry names an unknown member | `next: emb panel --question-file <file> --dir <a folder in the checkout>` or `next: emb panel --status [<id>]` |
+| 65 | The source is outside a git checkout, or retry/close names an unknown panel or retry names an unknown member | `next:` gives the checkout and question-only options, or `emb panel --status [<id>]` |
 | 66 | Unreadable question, missing or non-directory `--dir`, or nonexistent `--read` path | `next: ls -l <path>` |
-| 69 | Explicit engine disconnected or without a driver, git or tmux missing, unusable runtime folder, or panel creation fails with an operating-system error | `owner:` naming the fix; runtime and creation errors name `XDG_RUNTIME_DIR` |
+| 69 | Codex trust refusal before launch, unavailable question-only checkout, explicit engine disconnected or without a driver, git or tmux missing, unusable runtime folder, or panel creation fails with an operating-system error | `owner:` naming the fix |
+| 70 | The source checkout has no commit | `next:` gives the checkout and question-only options |
 | 74 | Ctrl+C, SIGTERM or SIGHUP while members ran; member turns keep running | The recovery action, or panel and run status when no run id is known |
 | 75 | Recovery, retry or close while the panel lock is held; no unfinished member to collect; member cannot be retried; or a close was refused | `next: emb panel --status <id>` |
 | 79 | Member worktree preparation failed, timed out or was cancelled before admission | Inspect the named logs, then use the printed fresh panel invocation |

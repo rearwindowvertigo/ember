@@ -125,6 +125,7 @@ def new_panel(
     members: Sequence[Mapping[str, Any]],
     left_out: Sequence[Mapping[str, str]],
     base: str | None = None,
+    question_only: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Build a panel record with independent nested member and attempt lists."""
@@ -148,6 +149,8 @@ def new_panel(
         "members": copy.deepcopy([{"speed": None, **member} for member in members]),
         "left_out": [dict(member) for member in left_out],
     }
+    if question_only:
+        panel["question_only"] = True
     _validate(panel_id, panel)
     return panel
 
@@ -189,6 +192,10 @@ def _validate(panel_id: str, panel: object) -> None:
         fields[choices.OPENCODE_ID_FORMAT] = "int"
     if isinstance(panel, dict) and "admission" in panel:
         fields["admission"] = "str"
+    if isinstance(panel, dict) and "admission_members" in panel:
+        fields["admission_members"] = "[int]"
+    if isinstance(panel, dict) and "question_only" in panel:
+        fields["question_only"] = "bool"
     _fields(panel_id, panel, fields, PANEL_NAME)
     assert isinstance(panel, dict)
     if not is_panel_id(panel_id) or panel["id"] != panel_id:
@@ -214,6 +221,10 @@ def _validate(panel_id: str, panel: object) -> None:
                 raise PanelError(panel_id, f"member {n} has an invalid speed")
         if "denied_paths" in member:
             fields["denied_paths"] = "[dict]"
+        if "trust_root" in member:
+            fields["trust_root"] = "str"
+        if "unstarted" in member:
+            fields["unstarted"] = "bool"
         _fields(panel_id, member, fields, f"member {n}")
         if member["n"] != n or member["status"] not in MEMBER_STATUSES:
             raise PanelError(panel_id, f"member {n} has an invalid number or status")

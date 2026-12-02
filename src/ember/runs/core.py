@@ -295,6 +295,9 @@ class StartOptions:
     retry_of: str | None = None
     """The run whose failed preparation this start retries."""
 
+    include_standing_read: bool = True
+    """Use the `sandbox.read` setting for this run."""
+
 
 @dataclass(frozen=True)
 class ReviewFollowUp:
@@ -488,6 +491,7 @@ class Core:
         self.admit = admit
         self.prepare_stop = prepare_stop
         self.last_run_id: str | None = None
+        self.start_session_attempted = False
         self.status_next: str | None = None
         self.status_owner: list[str] = []
         self.printed_owner: set[str] = set()
@@ -601,6 +605,15 @@ class Core:
         result = self._git(cwd, *args)
         return result.stdout.strip() if result.returncode == 0 else None
 
+    def repository_common(self, top: str | Path) -> Path:
+        """Resolve the common Git folder, including from a linked worktree."""
+        common = self._git_out(
+            top, "rev-parse", "--path-format=absolute", "--git-common-dir"
+        )
+        if not common:
+            raise RunError(exits.NOT_A_CHECKOUT, f"cannot find the git folder of {top}")
+        return Path(common).resolve()
+
     def _session_state(self, run_id: str) -> str:
         try:
             if not tmux.exists(run_id, env=self.env):
@@ -663,9 +676,13 @@ class Core:
 
     @contextlib.contextmanager
     def _engine_calls(self, run: Run, variant: str | None = None) -> Iterator[None]:
-        """Turn driver, tmux and runtime folder failures into exits 71, 72, 69."""
+        """Translate driver, tmux and runtime folder failures into run exits."""
         try:
             yield
+        except engines.ProjectTrustError as error:
+            raise RunError(
+                exits.UNAVAILABLE, str(error), "trust", dir=error.root, run=run.id
+            ) from error
         except engines.DriverError as error:
             raise RunError(
                 exits.ENGINE_FAILED,
@@ -1069,6 +1086,7 @@ class Core:
                 with exit 0.
         """
         self.last_run_id = None
+        self.start_session_attempted = False
         fallback = self._start_source(options.fallback_from, "--fallback-from")
         named_retry = self._start_source(options.retry_of, "--retry-of")
         source = named_retry or fallback
@@ -1104,12 +1122,7 @@ class Core:
         top = self._git_out(folder, "rev-parse", "--show-toplevel")
         if not top:
             raise RunError(exits.NOT_A_CHECKOUT, f"{folder} is not in a git checkout")
-        common_dir = self._git_out(
-            top, "rev-parse", "--path-format=absolute", "--git-common-dir"
-        )
-        if not common_dir:
-            raise RunError(exits.NOT_A_CHECKOUT, f"cannot find the git folder of {top}")
-        common = Path(common_dir).resolve()
+        common = self.repository_common(top)
         retry = self._preparation_retry(options, task_file, top, common, named_retry)
         if fallback is not None:
             self._check_fallback_source(
@@ -1149,7 +1162,8 @@ class Core:
                     driver, worker = self._select(options, settings)
                     self._check_worker_effort(driver, worker)
         engine = options.engine
-        self._check_codex_trust(engine, common)
+        if engine == "codex":
+            self.check_codex_trust(common.parent)
         if options.base is not None and not options.read_only:
             raise RunError(exits.USAGE, "a saved base requires a read-only run")
         base = self._git_out(
@@ -1234,9 +1248,10 @@ class Core:
         provider = self._sandbox_provider(engine)
         answers = settings["answers"]
         read = tuple(str(Path(path).resolve()) for path in options.read)
-        read_effective = tuple(
-            dict.fromkeys([*answers["sandbox.read"]["value"], *read])
+        standing = (
+            answers["sandbox.read"]["value"] if options.include_standing_read else ()
         )
+        read_effective = tuple(dict.fromkeys([*standing, *read]))
         brief = citations.append_sources(brief, read_effective)
         self._create_run_tmp(run_id, provider)
         try:
@@ -1665,16 +1680,13 @@ class Core:
         )
         return earlier, tip or None
 
-    def _check_codex_trust(self, engine: str, common: Path) -> None:
-        """Refuse an untrusted Codex repository before creating launch artifacts."""
-        if engine != "codex":
-            return
+    def check_codex_trust(self, root: Path) -> None:
+        """Refuse an untrusted Codex repository without writing or launching."""
         from ember.engines.codex import CodexDriver
 
-        root = common.parent
         try:
             CodexDriver(self.env).check_trust(root, self.env)
-        except engines.DriverError as error:
+        except engines.ProjectTrustError as error:
             raise RunError(exits.UNAVAILABLE, str(error), "trust", dir=root) from error
 
     def _check_kept(
@@ -1847,6 +1859,8 @@ class Core:
             self._save_snapshot(run, 1)
         if admit is not None:
             admit(run)
+            if run.engine == "codex":
+                self.check_codex_trust(common.parent)
         if spec.first_message is None:
             run = self._turn_sent(
                 run, 1, first_message(run.id, brief, read_only=run.read_only)
@@ -1860,6 +1874,8 @@ class Core:
         argv = ("/bin/sh", str(launch))
         if run.scoped:
             argv = scopes.command(run.id, argv)
+        # A failed session request can still have reached tmux.
+        self.start_session_attempted = True
         try:
             tmux.new_session(
                 run.id,
