@@ -632,6 +632,28 @@ def test_run_temporary_helpers_accept_a_private_base(tmp_path: Path) -> None:
     assert not folder.exists()
 
 
+def test_owned_tmp_cleanup_keeps_the_marker_until_file_cleanup_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = "codex-20260101-000000-aabbcc"
+    folder = paths.ensure_run_tmp_dir(run_id, base=tmp_path)
+    (folder / "blocked").touch()
+    unlink = os.unlink
+
+    def fail(name: str, *, dir_fd: int) -> None:
+        if name == "blocked":
+            raise PermissionError(name)
+        unlink(name, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", fail)
+        with pytest.raises(PermissionError, match="blocked"):
+            paths.remove_run_tmp_dir(run_id, base=tmp_path, require_owner=True)
+    assert (folder / paths.RUN_TMP_OWNER).read_text() == run_id
+    assert paths.remove_run_tmp_dir(run_id, base=tmp_path, require_owner=True)
+    assert not folder.exists()
+
+
 def test_clean_run_tmp_dir_keeps_selected_names_and_codex_entries(
     tmp_path: Path,
 ) -> None:
@@ -658,6 +680,7 @@ def test_clean_run_tmp_dir_keeps_selected_names_and_codex_entries(
             *keep,
             "codex-session",
             "codex-log",
+            paths.RUN_TMP_OWNER,
         }
         assert (outside / "untouched").is_file()
         for name in {*keep, "codex-session"}:
@@ -728,9 +751,8 @@ def test_clean_run_tmp_dir_continues_after_removal_errors(
         with pytest.raises(PermissionError) as caught:
             paths.clean_run_tmp_dir(ident, [], base=tmp_path)
     assert str(caught.value) == errors[0]
-    assert (
-        set(errors) == {entry.name for entry in folder.iterdir()} == {"first", "second"}
-    )
+    assert set(errors) == {"first", "second"}
+    assert {entry.name for entry in folder.iterdir()} == {*errors, paths.RUN_TMP_OWNER}
 
 
 def test_check_tmp_dir_uses_full_id_and_private_mode(tmp_path: Path) -> None:

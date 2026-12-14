@@ -1273,6 +1273,10 @@ def _task_report(flow_id: str, task: Mapping[str, Any]) -> dict[str, Any]:
             "cleanup",
         )
     }
+    for cleanup in task["cleanup"]:
+        if cleanup.get("branch") == task["branch"] and cleanup.get("observed_worktree"):
+            result["worktree"] = cleanup["observed_worktree"]
+            break
     result["findings"] = {
         severity: sum(item.get("severity") == severity for item in task["findings"])
         for severity in ("must", "should", "lead")

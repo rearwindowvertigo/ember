@@ -1,7 +1,7 @@
 import os
 from collections.abc import Callable
 from pathlib import Path
-from threading import Event
+from threading import Event, current_thread, main_thread
 from typing import Any
 from unittest.mock import Mock
 
@@ -10,10 +10,12 @@ from PySide6.QtCore import QProcessEnvironment
 from PySide6.QtWidgets import QDialog, QWidget
 from pytestqt.qtbot import QtBot
 
-from ember import choices, cli, db, deps, terminals, tmux, updates
+from ember import choices, cli, db, deps, engines, terminals, tmux, updates
 from ember.app import context as context_module
 from ember.app.context import AppContext
 from ember.engines import status
+from ember.runs import record
+from ember.runs.core import OrphanClosePreview, OrphanCloseReport
 
 from .test_runs import make_run, write_run  # pyrefly: ignore[missing-import]
 
@@ -768,6 +770,65 @@ def test_open_run_terminal_keeps_each_queued_clicks_token(
         "first-click-token",
     ]
     assert name not in env
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_orphan_acknowledgement_uses_tasks_and_reloads_models(
+    env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, refused: bool
+) -> None:
+    parent = record.parent("gapcheck")
+    assert parent is not None
+    run = write_run(
+        make_run(
+            env,
+            parent={**parent, "start": parent["start"] + 1},
+            status=record.WAITING,
+            turn_state=record.COMMITTED,
+        )
+    )
+    driver = Mock()
+    driver.close_activity.return_value = None
+    monkeypatch.setattr(engines, "load_driver", lambda _name, _env: driver)
+    probes = []
+
+    def missing(name: str, *, env: dict[str, str], strict: bool) -> bool:
+        assert current_thread() is not main_thread()
+        assert strict and name == run.id and env is run.env
+        probes.append(name)
+        return False
+
+    monkeypatch.setattr(tmux, "exists", missing)
+    context = AppContext(env)
+    context.flows.set_active(True)
+    qtbot.waitUntil(context.flows.loaded)
+    context.runs.reload()
+    qtbot.waitUntil(context.runs.loaded)
+    previews: list[OrphanClosePreview] = []
+    errors: list[Exception] = []
+    context.preview_orphan_close(run.id, previews.append, errors.append)
+    qtbot.waitUntil(lambda: bool(previews or errors))
+    assert not errors and previews[0].refusal is None
+    if refused:
+        record.update(run, {"owner_wait": ("Ask the owner",)})
+
+    warnings: list[OrphanCloseReport] = []
+    context.acknowledge_orphan(previews[0], warnings.append, errors.append)
+    qtbot.waitUntil(lambda: bool(warnings or errors))
+    qtbot.waitUntil(lambda: context.tasks.pending() == 0)
+    saved = record.load(run.id, env)
+    assert context.runs.runs() == [saved]
+    if refused:
+        assert not warnings and "waiting for an owner decision" in str(errors[0])
+        assert saved.owner_wait == ("Ask the owner",) and saved.status == record.WAITING
+        assert probes == [run.id]
+        driver.close.assert_not_called()
+    else:
+        assert not errors and warnings == [OrphanCloseReport((), ())]
+        assert saved.status == record.CLOSED and saved.acknowledged_at is not None
+        assert probes == [run.id, run.id]
+        driver.close.assert_called_once()
+    context.runs.stop()
+    context.flows.set_active(False)
 
 
 def test_show_screen_and_visibility(env: dict[str, str], qtbot: QtBot) -> None:

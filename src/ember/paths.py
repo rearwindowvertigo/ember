@@ -47,6 +47,9 @@ RUN_TMP_MIN_FREE_BYTES = 256 * 1024**2
 RUN_TMP_PATTERN = re.compile(r"ember-[0-9a-f]{6}\Z")
 """The exact names reserved for Codex run temporary folders."""
 
+RUN_TMP_OWNER = ".ember-run-owner"
+"""The full run ID written when Ember creates a temporary directory."""
+
 
 WORKTREES_NAME = "worktrees"
 """The folder in Ember's data folder that holds run and flow worktrees."""
@@ -237,7 +240,7 @@ def ensure_run_tmp_dir(
     *,
     base: Path | None = None,
 ) -> Path:
-    """Create a new run temporary folder at mode 700, refusing existing entries.
+    """Create a mode 700 temporary folder marked with its full run ID.
 
     The base must exist. No existing entry is followed or modified.
 
@@ -251,6 +254,8 @@ def ensure_run_tmp_dir(
     try:
         os.mkdir(folder.name, mode=DIR_MODE, dir_fd=fd)
         os.chmod(folder.name, DIR_MODE, dir_fd=fd, follow_symlinks=False)
+        with _open_tmp_dir(folder.name, dir_fd=fd) as directory:
+            _write_run_tmp_owner(directory, run_id)
     finally:
         os.close(fd)
     return folder
@@ -261,12 +266,15 @@ def remove_run_tmp_dir(
     env: Mapping[str, str] | None = None,
     *,
     base: Path | None = None,
+    require_owner: bool = False,
 ) -> bool:
     """Remove a run's temporary entry without following symlinks out of it.
 
     Return whether an entry was removed. Missing folders need no removal.
     The parent is opened without following a symlink, and removal is relative
-    to that descriptor. A symlink at the run's name is unlinked itself.
+    to that descriptor. With `require_owner`, only a real directory marked
+    with the full run ID can be removed. Otherwise a symlink at the run's
+    name is unlinked itself.
 
     Raises:
         OSError: An entry cannot be removed or its parent is a symlink.
@@ -279,11 +287,10 @@ def remove_run_tmp_dir(
         return False
     try:
         try:
-            info = os.stat(folder.name, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode):
-                shutil.rmtree(folder.name, dir_fd=fd)
+            if require_owner:
+                _remove_owned_run_tmp(fd, folder, run_id)
             else:
-                os.unlink(folder.name, dir_fd=fd)
+                _remove_tmp_entry(fd, folder.name)
         except FileNotFoundError:
             return False
     finally:
@@ -301,6 +308,70 @@ def _open_tmp_dir(path: Path | str, *, dir_fd: int | None = None) -> Iterator[in
         os.close(fd)
 
 
+def _write_run_tmp_owner(directory: int, run_id: str) -> None:
+    """Write a new ownership marker relative to the open directory."""
+    marker = os.open(
+        RUN_TMP_OWNER,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        FILE_MODE,
+        dir_fd=directory,
+    )
+    with os.fdopen(marker, "wb") as owner:
+        os.fchmod(owner.fileno(), FILE_MODE)
+        owner.write(run_id.encode("utf-8"))
+
+
+def _remove_tmp_entry(directory: int, name: str) -> None:
+    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(name, dir_fd=directory)
+    else:
+        os.unlink(name, dir_fd=directory)
+
+
+def _remove_owned_run_tmp(parent: int, folder: Path, run_id: str) -> None:
+    """Verify and clean the same directory, keeping its marker until removal."""
+    with _open_tmp_dir(folder.name, dir_fd=parent) as directory:
+        opened = os.fstat(directory)
+        expected = run_id.encode("utf-8")
+        try:
+            marker = os.open(
+                RUN_TMP_OWNER,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=directory,
+            )
+            try:
+                info = os.fstat(marker)
+                matches = (
+                    opened.st_uid == info.st_uid == os.getuid()
+                    and stat.S_ISREG(info.st_mode)
+                    and os.read(marker, len(expected) + 1) == expected
+                )
+            finally:
+                os.close(marker)
+        except OSError as error:
+            raise PermissionError(
+                "cannot verify the temporary directory's owner"
+            ) from error
+        if not matches:
+            raise PermissionError("the temporary directory is not marked for this run")
+        for entry in os.listdir(directory):
+            if entry != RUN_TMP_OWNER:
+                with contextlib.suppress(FileNotFoundError):
+                    _remove_tmp_entry(directory, entry)
+        if not os.path.samestat(
+            opened, os.stat(folder.name, dir_fd=parent, follow_symlinks=False)
+        ):
+            raise PermissionError("the temporary directory changed during cleanup")
+        os.unlink(RUN_TMP_OWNER, dir_fd=directory)
+        try:
+            os.rmdir(folder.name, dir_fd=parent)
+        except OSError:
+            with contextlib.suppress(OSError):
+                _write_run_tmp_owner(directory, run_id)
+            raise
+
+
 def clean_run_tmp_dir(
     run_id: str,
     keep: Iterable[str],
@@ -308,7 +379,7 @@ def clean_run_tmp_dir(
     *,
     base: Path | None = None,
 ) -> None:
-    """Remove worker leftovers, keeping the named entries and every codex-* entry.
+    """Remove leftovers, keeping the owner, named entries and codex-* entries.
 
     A missing folder needs no cleanup. Try every entry before raising the
     first removal error.
@@ -327,17 +398,13 @@ def clean_run_tmp_dir(
             fd = opened.enter_context(_open_tmp_dir(folder.name, dir_fd=parent))
         except FileNotFoundError:
             return
-        kept = set(keep)
+        kept = {RUN_TMP_OWNER, *keep}
         failure = None
         for name in os.listdir(fd):
             if name in kept or name.startswith("codex-"):
                 continue
             try:
-                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if stat.S_ISDIR(info.st_mode):
-                    shutil.rmtree(name, dir_fd=fd)
-                else:
-                    os.unlink(name, dir_fd=fd)
+                _remove_tmp_entry(fd, name)
             except FileNotFoundError:
                 continue
             except OSError as error:
