@@ -59,9 +59,12 @@ stays writable. Codex walks `/tmp` and denies every other entry matching
 `ember-<6 hex>` by name. When a flow accepts a task, a writer whose turn is
 still running keeps its files. For an open sandboxed Codex writer whose turn
 is collected or committed, acceptance removes every top-level entry except
-`config`, `data`, `state` and entries whose names start with `codex-`.
+`config`, `data`, `state`, the `.ember-run-owner` file with the full run id,
+and entries whose names start with `codex-`.
 Ember removes the folder on close, worktree removal
-or record pruning. An unscoped prune also removes matching folders no record
+or record pruning. Hand-merge reconciliation and orphan acknowledgement
+keep temporary folders without a matching ownership marker and report why.
+An unscoped prune also removes matching folders no record
 names, only when owned by the current user, not symlinks, and every record
 could be read. It also sweeps unrecorded entries in
 `$XDG_CACHE_HOME/ember/tmp` from 0.20.0 under the same record-readability rule.
