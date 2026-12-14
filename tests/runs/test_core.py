@@ -24,9 +24,14 @@ from ember.engines import Driver, LaunchSpec, models, opencode2, status
 from ember.engines.codex import CodexDriver, codex_home
 from ember.engines.opencode import OpenCodeDriver
 from ember.engines.opencode2 import DeliveryUncertainError, OpenCode2Driver
+from ember.flows import command as flow_command
+from ember.flows import lock as flow_lock
+from ember.flows import record as flow_record
+from ember.panels import record as panel_record
 from ember.runs import announcements, core, exits, record, steps
 from ember.runs.core import Core, RunError, StartOptions
-from engines.test_opencode2 import STUB_SERVER  # pyrefly: ignore[missing-import]
+from engines.test_opencode import Server as OpenCodeServer  # pyrefly: ignore[missing-import]
+from engines.test_opencode2 import STUB_SERVER, Server  # pyrefly: ignore[missing-import]
 
 from .stub_engine import (  # pyrefly: ignore[missing-import]
     StubDriver,
@@ -38,6 +43,7 @@ from .stub_engine import (  # pyrefly: ignore[missing-import]
     script_path,
     session_folder,
 )
+from .test_record import _flow  # pyrefly: ignore[missing-import]
 
 
 @pytest.fixture
@@ -3230,6 +3236,559 @@ def test_close_settled_refuses_an_unreadable_pane(
     assert record.load(run_id, env).status == record.WAITING
     assert driver.closed == [] and temporary.exists()
     assert session_folder(tmp_path, run_id).exists()
+
+
+def _orphan_writer(
+    env: dict[str, str],
+    tmp_path: Path,
+    command: str = "gapcheck",
+    parent_id: str | None = None,
+    *,
+    engine: str = "claude",
+) -> record.Run:
+    run = _bare_run(env, tmp_path, engine, "none")
+    parent = record.parent(command, parent_id)
+    assert parent is not None
+    run = replace(
+        run,
+        folder=record.make_run_dir(run.id, env),
+        status=record.WAITING,
+        turn=1,
+        turn_state=record.COMMITTED,
+        parent={**parent, "start": parent["start"] + 1},
+        commits=("1" * 40,),
+        last_exit=0,
+    )
+    record.save(run)
+    return run
+
+
+def test_acknowledge_orphan_keeps_dirty_work_and_retries_temporary_cleanup(
+    tmp_path: Path,
+    env: dict[str, str],
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = _driver(env)
+    run_id = _started(tmp_path, env, repo, capsys, "Task\n@write a value", driver)
+    parent = record.parent("gapcheck")
+    assert parent is not None
+    run = record.update(
+        record.load(run_id, env), {"parent": {**parent, "start": parent["start"] + 1}}
+    )
+    tmux.kill(run.id, env=env)
+    head = git(repo, "rev-parse", run.branch or "", env=env)
+    dirty = Path(run.worktree) / "a"
+    dirty.write_text("uncommitted\n")
+    untracked = dirty.with_name("notes.txt")
+    untracked.write_text("local notes\n")
+    temporary = paths.ensure_run_tmp_dir(run.id, env)
+
+    def blocked(
+        run_id: str, env: Mapping[str, str] | None = None, *, require_owner: bool
+    ) -> bool:
+        assert require_owner
+        saved = record.load(run_id, env)
+        assert saved.status == record.CLOSED and saved.acknowledged_at is not None
+        raise PermissionError("denied by test")
+
+    commands = _core(env, driver)
+    preview = commands.orphan_close_preview(run.id)
+    assert preview.refusal is None and preview.session == (core.MISSING, None)
+    with monkeypatch.context() as patch:
+        patch.setattr(paths, "remove_run_tmp_dir", blocked)
+        report = commands.acknowledge_orphan(preview)
+        assert report.cleanup_warnings and not report.shutdown_warnings
+    warning = capsys.readouterr().err
+    assert str(temporary) in warning and "denied by test" in warning
+    assert temporary.is_dir()
+    acknowledged = record.load(run.id, env)
+    assert acknowledged.acknowledgement_reason == preview.reason
+    assert acknowledged.commits == run.commits
+    assert acknowledged.last_exit == run.last_exit
+    assert acknowledged.last_reason == run.last_reason
+    assert acknowledged.reply is not None and Path(acknowledged.reply).is_file()
+    assert record.outcome_path(acknowledged, 1).is_file()
+    assert _core(env, driver).acknowledge_orphan(preview) == core.OrphanCloseReport(
+        (), ()
+    )
+    assert record.load(run.id, env) == acknowledged
+    assert driver.closed == [run.id] and not temporary.exists()
+    assert dirty.read_text() == "uncommitted\n"
+    assert untracked.read_text() == "local notes\n"
+    assert git(repo, "rev-parse", run.branch or "", env=env) == head
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"turn_state": record.SENT}, "not settled"),
+        ({"turn_state": record.COLLECTED}, "not settled"),
+        ({"owner_wait": ("Ask the owner",)}, "waiting for an owner decision"),
+        ({"last_variant": "complete"}, "its completed outcome is unavailable"),
+        (
+            {"last_reason": "capacity retry delivery is uncertain; ask the lead"},
+            "delivery of turn 1.* is uncertain",
+        ),
+    ],
+)
+def test_acknowledge_orphan_rechecks_an_unsettled_turn(
+    tmp_path: Path, env: dict[str, str], change: dict[str, object], message: str
+) -> None:
+    run = _orphan_writer(env, tmp_path)
+    temporary = paths.ensure_run_tmp_dir(run.id, env)
+    commands = _core(env)
+    preview = commands.orphan_close_preview(run.id)
+    assert preview.refusal is None
+    fresh = record.update(run, change)
+    with pytest.raises(RunError, match=message):
+        commands.acknowledge_orphan(preview)
+    refusal = commands.orphan_close_preview(run.id).refusal
+    assert refusal is not None
+    with pytest.raises(RunError, match=message):
+        raise refusal
+    assert record.load(run.id, env) == fresh and temporary.exists()
+
+
+def test_acknowledge_orphan_does_not_close_a_newer_committed_turn(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    run = _orphan_writer(env, tmp_path)
+    commands = _core(env)
+    preview = commands.orphan_close_preview(run.id)
+    fresh = record.update(run, {"turn": 2, "commits": (*run.commits, "2" * 40)})
+    temporary = paths.ensure_run_tmp_dir(run.id, env)
+    with pytest.raises(RunError, match="changed since confirmation"):
+        commands.acknowledge_orphan(preview)
+    assert record.load(run.id, env) == fresh and temporary.exists()
+
+
+def test_acknowledge_orphan_distinguishes_a_probe_error_from_a_missing_session(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _orphan_writer(env, tmp_path)
+    commands = _core(env)
+    preview = commands.orphan_close_preview(run.id)
+    assert preview.refusal is None and preview.session == (core.MISSING, None)
+    probe = Mock(side_effect=tmux.TmuxError("test probe failure"))
+    monkeypatch.setattr(tmux, "exists", probe)
+    with pytest.raises(RunError, match="cannot verify the session.*test probe failure"):
+        commands.acknowledge_orphan(preview)
+    probe.assert_called_once_with(run.id, env=env, strict=True)
+    assert record.load(run.id, env) == run
+
+
+def test_orphan_acknowledgement_refuses_an_unreadable_parent_identity(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _orphan_writer(env, tmp_path)
+    assert run.parent is not None
+    stat_file = processes.PROC / str(run.parent["pid"]) / "stat"
+    commands = _core(env)
+    confirmed = commands.orphan_close_preview(run.id)
+    assert confirmed.refusal is None
+    read = Path.read_text
+
+    def unreadable(path: Path, *args: Any, **kwargs: Any) -> str:  # noqa: ANN401
+        if path == stat_file:
+            raise PermissionError("process identity denied")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    with pytest.raises(
+        RunError, match="Cannot verify parent .*process identity denied"
+    ):
+        commands.orphan_close_preview(run.id)
+    with pytest.raises(
+        RunError, match="Cannot verify parent .*process identity denied"
+    ):
+        commands.acknowledge_orphan(confirmed)
+    assert record.load(run.id, env) == run
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_orphan_cleanup_keeps_temporary_files_owned_by_a_newer_run(
+    tmp_path: Path, env: dict[str, str], retry: bool
+) -> None:
+    run = _orphan_writer(env, tmp_path, engine="codex")
+    commands = _core(env)
+    preview = commands.orphan_close_preview(run.id)
+    assert preview.refusal is None
+    if retry:
+        assert commands.acknowledge_orphan(preview) == core.OrphanCloseReport((), ())
+    suffix = run.id.rsplit("-", 1)[1]
+    newer_id = f"codex-20260222-000000-{suffix}"
+    newer = replace(
+        run,
+        id=newer_id,
+        folder=record.make_run_dir(newer_id, env),
+        status=record.RUNNING,
+        turn_state=record.SENT,
+        parent=None,
+    )
+    record.save(newer)
+    temporary = paths.ensure_run_tmp_dir(newer.id, env)
+    assert temporary == paths.run_tmp_dir(run.id, env)
+    newer_file = temporary / "working.txt"
+    newer_file.write_text("active worker's data")
+    previous = record.load(run.id, env).acknowledged_at
+    warnings = commands.acknowledge_orphan(preview)
+    assert len(warnings.cleanup_warnings) == 1
+    assert str(temporary) in warnings.cleanup_warnings[0]
+    assert "not marked for this run" in warnings.cleanup_warnings[0]
+    saved = record.load(run.id, env)
+    assert saved.status == record.CLOSED and saved.acknowledged_at is not None
+    if retry:
+        assert saved.acknowledged_at == previous
+    assert newer_file.read_text() == "active worker's data"
+    assert record.load(newer.id, env) == newer
+
+
+def test_orphan_cleanup_retains_an_unmarked_legacy_directory(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    run = _orphan_writer(env, tmp_path)
+    temporary = paths.run_tmp_dir(run.id, env)
+    temporary.mkdir(mode=0o700)
+    file = temporary / "keep"
+    file.touch()
+    commands = _core(env)
+    report = commands.acknowledge_orphan(commands.orphan_close_preview(run.id))
+    assert "cannot verify the temporary directory's owner" in report.cleanup_warnings[0]
+    assert str(temporary) in report.cleanup_warnings[0]
+    assert file.is_file() and record.load(run.id, env).status == record.CLOSED
+
+
+def test_acknowledge_orphan_refuses_unstarted_preparation(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    run = _orphan_writer(env, tmp_path)
+    worktree = Path(run.worktree)
+    worktree.mkdir()
+    prepared = worktree / "data"
+    prepared.write_text("prepared files")
+    fresh = record.update(
+        run,
+        {
+            "status": record.STARTING,
+            "preparation": {
+                "state": "ok",
+                "command": "prepare",
+                "log": str(run.folder / "prepare.log"),
+                "exit": 0,
+                "seconds": 1.0,
+                "left_behind": [str(prepared)],
+            },
+            "turn": 0,
+            "turn_state": None,
+            "commits": (),
+        },
+    )
+    commands = _core(env)
+    preview = commands.orphan_close_preview(run.id)
+    assert preview.refusal is not None and "unstarted" in str(preview.refusal)
+    with pytest.raises(RunError, match="unstarted"):
+        commands.acknowledge_orphan(preview)
+    assert record.load(run.id, env) == fresh and prepared.is_file()
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_acknowledge_orphan_rechecks_result_collection(
+    env: dict[str, str], tmp_path: Path, broken: bool
+) -> None:
+    run = _orphan_writer(env, tmp_path)
+    commands = _core(env)
+    preview = commands.orphan_close_preview(run.id)
+    assert preview.refusal is None
+    outcome = {
+        "state": "done",
+        "seconds": 0,
+        "reason": None,
+        "provider_error": False,
+        "signed_out": False,
+        "incomplete": None,
+    }
+    record.outcome_path(run, 1).write_text("broken" if broken else json.dumps(outcome))
+    message = "cannot read" if broken else "still needs result collection"
+    with pytest.raises(RunError, match=message):
+        commands.acknowledge_orphan(preview)
+    assert record.load(run.id, env) == run
+
+
+def test_acknowledge_orphan_rechecks_the_idle_session(
+    tmp_path: Path,
+    env: dict[str, str],
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = _driver(env)
+    run_id = _started(tmp_path, env, repo, capsys, driver=driver)
+    parent = record.parent("gapcheck")
+    assert parent is not None
+    run = record.update(
+        record.load(run_id, env), {"parent": {**parent, "start": parent["start"] + 1}}
+    )
+    commands = _core(env, driver)
+    preview = commands.orphan_close_preview(run_id)
+    assert preview.refusal is None
+    assert preview.session is not None and preview.session[0] == core.LIVE
+    driver.foreign = "new input"
+    with pytest.raises(RunError, match="holds messages Ember did not send"):
+        commands.acknowledge_orphan(preview)
+    assert not driver.closed and record.load(run_id, env) == run
+    driver.foreign = None
+    driver.idle = engines.BUSY
+    with pytest.raises(RunError, match="is busy"):
+        commands.acknowledge_orphan(preview)
+    driver.idle = None
+    with monkeypatch.context() as patch:
+        patch.setattr(driver, "close_activity", Mock(return_value=None))
+        with pytest.raises(RunError, match="cannot verify the live pane"):
+            commands.acknowledge_orphan(preview)
+    tmux.kill(run.id, env=env)
+    with pytest.raises(RunError, match="session of .* changed"):
+        commands.acknowledge_orphan(preview)
+    assert not driver.closed and record.load(run_id, env) == run
+
+
+@pytest.fixture(params=[1, 2], ids=["opencode1", "opencode2"])
+def orphan_opencode_backend(
+    tmp_path: Path, env: dict[str, str], request: pytest.FixtureRequest
+) -> Iterator[tuple[record.Run, OpenCodeDriver, OpenCodeServer | Server]]:
+    """A settled synthetic run with its own HTTP server."""
+    run = _orphan_writer(env, tmp_path, engine="opencode")
+    driver = (
+        OpenCode2Driver(env, poll_seconds=0.01)
+        if request.param == 2
+        else OpenCodeDriver(env, poll_seconds=0.01)
+    )
+    engine = opencode2.opencode
+    record.write_private(run.folder / engine.PASSWORD_NAME, "test password")
+    driver._save(run, port=engine.choose_port(), session="ses_test", sent=[])
+    folder = tmp_path / "server"
+    folder.mkdir()
+    server = Server(run, folder) if request.param == 2 else OpenCodeServer(run, folder)
+    try:
+        server.start()
+        assert server.process is not None
+        driver._save(run, server=engine.process_identity(server.process.pid))
+        yield run, driver, server
+    finally:
+        if server.process is not None and server.process.poll() is None:
+            server.stop()
+
+
+def test_orphan_acknowledgement_checks_opencode_backend_after_view_exit(
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    orphan_opencode_backend: tuple[record.Run, OpenCodeDriver, OpenCodeServer | Server],
+) -> None:
+    run, driver, server = orphan_opencode_backend
+    commands = _core(env, driver)
+    v2 = isinstance(driver, OpenCode2Driver)
+    activity = "active.json" if v2 else "status.json"
+    monkeypatch.setattr(tmux, "exists", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(tmux, "pane_pid", lambda *_args, **_kwargs: None)
+    stop = Mock(wraps=driver.close)
+    monkeypatch.setattr(driver, "close", stop)
+
+    server.write(activity, {"ses_test": {"type": "busy"}})
+    busy = commands.orphan_close_preview(run.id)
+    assert busy.session == (core.DEAD, None)
+    assert busy.refusal is not None and "a turn is running" in str(busy.refusal)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            opencode2.opencode, "boot_identity", Mock(side_effect=FileNotFoundError)
+        )
+        unknown = commands.orphan_close_preview(run.id)
+        assert unknown.refusal is not None and "cannot verify" in str(unknown.refusal)
+
+    server.write(activity, {} if v2 else {"ses_other": {"type": "idle"}})
+    confirmed = commands.orphan_close_preview(run.id)
+    assert confirmed.refusal is None
+    server.write(activity, {"ses_other": {"type": "busy"}})
+    assert driver.idle_state(run).state == engines.IDLE
+    with pytest.raises(
+        RunError, match="another session on the OpenCode server is active"
+    ):
+        commands.acknowledge_orphan(confirmed)
+    busy = commands.orphan_close_preview(run.id)
+    assert busy.refusal is not None and "another session" in str(busy.refusal)
+
+    server.write(activity, [] if v2 else {"ses_other": None})
+    with pytest.raises(RunError, match="cannot read the session status"):
+        commands.acknowledge_orphan(confirmed)
+    unknown = commands.orphan_close_preview(run.id)
+    assert unknown.refusal is not None and "cannot read the session status" in str(
+        unknown.refusal
+    )
+
+    server.write(activity, {"ses_test": {"type": "busy"}})
+    with pytest.raises(RunError, match="a turn is running"):
+        commands.acknowledge_orphan(confirmed)
+    server.write(activity, {})
+    message = (
+        {"type": "user", "id": "msg_owner"}
+        if v2
+        else {"info": {"role": "user", "id": "msg_owner"}, "parts": []}
+    )
+    server.write("messages.json", [message])
+    with pytest.raises(RunError, match="holds messages Ember did not send"):
+        commands.acknowledge_orphan(confirmed)
+    stop.assert_not_called()
+    assert record.load(run.id, env) == run
+    assert server.process is not None and server.process.poll() is None
+
+    server.stop()
+    monkeypatch.setattr(tmux, "exists", lambda *_args, **_kwargs: False)
+    missing = commands.orphan_close_preview(run.id)
+    assert missing.refusal is None and missing.session == (core.MISSING, None)
+    assert commands.acknowledge_orphan(missing) == core.OrphanCloseReport((), ())
+    stop.assert_called_once_with(run)
+    assert record.load(run.id, env).status == record.CLOSED
+
+
+def test_orphan_acknowledgement_refuses_live_opencode_pane_after_server_stops(
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    orphan_opencode_backend: tuple[record.Run, OpenCodeDriver, OpenCodeServer | Server],
+) -> None:
+    run, driver, server = orphan_opencode_backend
+    commands = _core(env, driver)
+    monkeypatch.setattr(tmux, "exists", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(tmux, "pane_pid", lambda *_args, **_kwargs: 2**22 + 1)
+    stop = Mock(side_effect=AssertionError("must leave the live pane alone"))
+    monkeypatch.setattr(commands, "_stop_session", stop)
+    confirmed = commands.orphan_close_preview(run.id)
+    assert confirmed.refusal is None and confirmed.session == (core.LIVE, 2**22 + 1)
+
+    server.stop()
+    with pytest.raises(RunError, match="server has stopped and its pane is still live"):
+        commands.acknowledge_orphan(confirmed)
+    fresh = commands.orphan_close_preview(run.id)
+    assert fresh.session == confirmed.session and fresh.refusal is not None
+    assert "server has stopped and its pane is still live" in str(fresh.refusal)
+    stop.assert_not_called()
+    assert record.load(run.id, env) == run
+
+
+def test_acknowledged_detached_run_reports_temporary_cleanup_once_after_save(
+    tmp_path: Path, env: dict[str, str], repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = _core(env, quiet=True)
+    assert _start(commands, repo, _brief(tmp_path, "Read\n"), read_only=True) == 0
+    assert commands.last_run_id is not None
+    run = record.load(commands.last_run_id, env)
+    parent = record.parent("gapcheck")
+    assert parent is not None
+    record.update(run, {"parent": {**parent, "start": parent["start"] + 1}})
+    tmux.kill(run.id, env=env)
+    assert run.detached and Path(run.worktree).is_dir()
+    temporary = paths.ensure_run_tmp_dir(run.id, env)
+    preview = commands.orphan_close_preview(run.id)
+    remove = Mock(side_effect=PermissionError("cleanup blocked"))
+    with monkeypatch.context() as patch:
+        patch.setattr(paths, "remove_run_tmp_dir", remove)
+        assert commands.acknowledge_orphan(preview).cleanup_warnings
+    remove.assert_called_once_with(run.id, env, require_owner=True)
+    saved = record.load(run.id, env)
+    assert saved.acknowledged_at is not None and saved.status == record.CLOSED
+    assert not Path(run.worktree).exists() and temporary.exists()
+    assert commands.acknowledge_orphan(preview) == core.OrphanCloseReport((), ())
+    assert record.load(run.id, env) == saved and not temporary.exists()
+
+
+@pytest.mark.parametrize("parent_kind", ["flow", "panel"])
+def test_acknowledge_orphan_refuses_busy_parent(
+    tmp_path: Path, env: dict[str, str], parent_kind: str
+) -> None:
+    if parent_kind == "flow":
+        parent_id = _flow(env, tmp_path, "done")["id"]
+        hold = flow_lock.hold
+    else:
+        parent_id = panel_record.new_id()
+        hold = panel_record.hold
+    run = _orphan_writer(env, tmp_path, parent_kind, parent_id)
+    commands = _core(env)
+    preview = commands.orphan_close_preview(run.id)
+    assert preview.refusal is None
+    with hold(parent_id, env), pytest.raises(RunError, match="parent .* is busy"):
+        commands.acknowledge_orphan(preview)
+    assert record.load(run.id, env) == run
+    assert commands.acknowledge_orphan(preview) == core.OrphanCloseReport((), ())
+
+
+def test_acknowledge_orphan_defers_to_a_reserved_flow_start(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow = _flow(env, tmp_path, "stopped")
+    run = _orphan_writer(env, tmp_path, "flow", flow["id"])
+    commands = _core(env)
+    preview = commands.orphan_close_preview(run.id)
+    assert preview.refusal is None
+    startup = flow_record.folder(flow["id"], env) / "startup.json"
+    startup.write_text(json.dumps({"at": time.time(), "after": 0}))
+    hold = Mock(side_effect=AssertionError("startup owns the next lifetime lock"))
+    monkeypatch.setattr(flow_lock, "hold", hold)
+    with pytest.raises(RunError, match="runner for .* is starting"):
+        commands.acknowledge_orphan(preview)
+    hold.assert_not_called()
+    assert record.load(run.id, env) == run
+
+
+def test_acknowledgement_does_not_suppress_concurrent_lead_answer_startup(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow = _flow(env, tmp_path, "stopped")
+    flow["tasks"][0]["status"] = "stopped"
+    flow_record.save(flow, env)
+    flow_id = flow["id"]
+    run = _orphan_writer(env, tmp_path, "flow", flow_id)
+    commands = _core(env)
+    preview = commands.orphan_close_preview(run.id)
+    assert preview.refusal is None
+    closing, answering = threading.Event(), threading.Event()
+    stop = commands._stop_session
+    lifecycle = flow_command.lifecycle
+
+    def pause(
+        current: record.Run, *, session: tuple[str, int | None]
+    ) -> tuple[str, ...]:
+        assert flow_lock.live(flow_id, env)
+        closing.set()
+        assert answering.wait(5)
+        return stop(current, session=session)
+
+    @contextlib.contextmanager
+    def observe(
+        name: str, env: Mapping[str, str], *, blocking: bool = True
+    ) -> Iterator[None]:
+        if blocking:
+            with pytest.raises(flow_lock.Busy), lifecycle(name, env, blocking=False):
+                pytest.fail("the acknowledgement released lifecycle during close")
+            answering.set()
+        with lifecycle(name, env, blocking=blocking):
+            yield
+            if not blocking:
+                assert not flow_lock.live(name, env)
+
+    launch = Mock()
+    monkeypatch.setattr(commands, "_stop_session", pause)
+    monkeypatch.setattr(flow_command, "lifecycle", observe)
+    monkeypatch.setattr(tmux, "new_session", launch)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        acknowledgement = pool.submit(commands.acknowledge_orphan, preview)
+        assert closing.wait(5)
+        answer = pool.submit(main, ["flow", "--lead", flow_id, "a", "--drop"], env=env)
+        assert acknowledgement.result(timeout=5) == core.OrphanCloseReport((), ())
+        assert answer.result(timeout=5) == 0
+    launch.assert_called_once()
+    assert launch.call_args.args == (flow_id,)
+    queued = flow_record.read_answers(flow_id, env)[0]
+    assert queued is not None and queued["kind"] == "drop"
+    assert record.load(run.id, env).status == record.CLOSED
 
 
 def test_close_ends_a_process_the_worker_detached(

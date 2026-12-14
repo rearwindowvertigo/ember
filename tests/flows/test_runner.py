@@ -1514,7 +1514,7 @@ def test_acceptance_cleans_the_open_writer_tmp(
             record.save(flow, h.env)
         item = h.run()["tasks"][0]
     assert item["status"] == "merged"
-    assert {entry.name for entry in folder.iterdir()} == kept
+    assert {entry.name for entry in folder.iterdir()} == {paths.RUN_TMP_OWNER, *kept}
     followup = h.tmp / "followup.md"
     followup.write_text("@write a later")
     core = h.factory(h.env)
@@ -2151,7 +2151,7 @@ def test_lead_accept_cleans_leftovers_of_a_later_refused_turn(h: Harness) -> Non
     h.answer("accept", commit=item["head"])
     h.instance().answers()
     assert h.flow()["tasks"][0]["status"] == "accepted"
-    assert not list(folder.iterdir())
+    assert {entry.name for entry in folder.iterdir()} == {paths.RUN_TMP_OWNER}
 
 
 def test_resume_merges_without_retrying_interrupted_accept_cleanup(

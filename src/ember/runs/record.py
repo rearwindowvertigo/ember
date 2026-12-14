@@ -251,19 +251,34 @@ class Run:
     selection_origin: str | None = None
     """How a single-worker start chose its worker, if recorded."""
 
+    acknowledgement_reason: str | None = None
+    """Why the owner acknowledged the run as orphaned, if recorded."""
+
+    acknowledged_at: float | None = None
+    """When the owner acknowledged the run and closed it, if recorded."""
+
+    shutdown_warnings: tuple[str, ...] = ()
+    """Process warnings recorded when the run was acknowledged and closed."""
+
     def to_json(self) -> dict[str, Any]:
         """Return the stored fields as a JSON-ready dict.
 
         Returns:
             The stored record with tuples as lists and the full OpenCode model
             id marker. Empty preparation, start arguments, run links, speed and
-            selection origin are omitted, as is an inactive preservation flag.
+            selection origin are omitted, as are unset acknowledgement fields
+            and an inactive preservation flag.
         """
         result: dict[str, Any] = {}
         for item in fields(self):
             if item.name in ("folder", "env"):
                 continue
             value = getattr(self, item.name)
+            if value is None and item.name in (
+                "acknowledgement_reason",
+                "acknowledged_at",
+            ):
+                continue
             if not value and item.name in (
                 "preparation",
                 "start_argv",
@@ -272,6 +287,7 @@ class Run:
                 "speed",
                 "selection_origin",
                 "preserve_ignored",
+                "shutdown_warnings",
             ):
                 continue
             result[item.name] = list(value) if isinstance(value, tuple) else value
@@ -321,6 +337,9 @@ _TYPES: dict[str, tuple[tuple[type, ...], bool]] = {
     "started_at": ((int, float), False),
     "updated_at": ((int, float), False),
     "ended_at": ((int, float), True),
+    "acknowledgement_reason": (_STR, True),
+    "acknowledged_at": ((int, float), True),
+    "shutdown_warnings": ((list,), False),
     "last_exit": ((int,), True),
     "last_reason": (_STR, True),
     "last_variant": (_STR, True),
@@ -703,6 +722,9 @@ def from_json(value: object, folder: Path, env: Mapping[str, str] | None = None)
         "fallback_from": None,
         "speed": None,
         "selection_origin": None,
+        "acknowledgement_reason": None,
+        "acknowledged_at": None,
+        "shutdown_warnings": [],
         **value,
     }
     values: dict[str, Any] = {}
@@ -754,12 +776,24 @@ def from_json(value: object, folder: Path, env: Mapping[str, str] | None = None)
         values["answered_at"]
     ):
         raise RecordError(name, "run.json has an invalid answered_at")
+    acknowledged = values["acknowledged_at"]
+    reason = values["acknowledgement_reason"]
+    if (
+        acknowledged is not None or reason is not None or values["shutdown_warnings"]
+    ) and (
+        not _nonnegative_number(acknowledged)
+        or not reason
+        or not reason.strip()
+        or values["status"] != CLOSED
+    ):
+        raise RecordError(name, "run.json has an invalid acknowledgement")
     for key in (
         "started_at",
         "updated_at",
         "ended_at",
         "last_screen_change_at",
         "answered_at",
+        "acknowledged_at",
     ):
         if values[key] is not None:
             values[key] = float(values[key])
@@ -862,20 +896,20 @@ class ParentState:
     - `resume`: the parent flow or panel still lists the run and can collect
       it once it is resumed or recovered, but no process of it is running.
     - `orphaned`: no running or resumable parent holds the run.
-    - `unknown`: the parent record exists but cannot be read.
+    - `unknown`: the parent's record or process identity cannot be verified.
     """
 
     state: str
     command: str | None = None
     id: str | None = None
     status: str | None = None
-    """The parent record's status, for `lead` and `resume`."""
+    """The parent record's status, if available."""
     ended_at: float | None = None
     """When the parent record ended, or else when it last changed, for `resume`."""
     ended: bool = False
     """Whether `ended_at` is the parent's end rather than its last change."""
     error: str | None = None
-    """Why the parent record cannot be read, for `unknown`."""
+    """Why ownership cannot be verified, for `unknown`."""
 
 
 def _flow_runs(flow: Mapping[str, Any]) -> set[str]:
@@ -906,7 +940,9 @@ def _panel_runs(panel: Mapping[str, Any]) -> set[str]:
     }
 
 
-def parent_state(run: Run, proc_locks: Path | None = None) -> ParentState:
+def parent_state(
+    run: Run, proc_locks: Path | None = None, *, locked_parent: str | None = None
+) -> ParentState:
     """Return who holds an open run, without writing or locking anything.
 
     A gap check, and a parent with no id, owns its run only while the
@@ -919,6 +955,7 @@ def parent_state(run: Run, proc_locks: Path | None = None) -> ParentState:
     Args:
         run: The run.
         proc_locks: The kernel's lock table; `None` reads `/proc/locks`.
+        locked_parent: The parent whose lifetime lock this caller already holds.
 
     Returns:
         The parent state.
@@ -928,7 +965,12 @@ def parent_state(run: Run, proc_locks: Path | None = None) -> ParentState:
     from ember import locks
 
     command, parent_id = run.parent["command"], run.parent["id"]
-    starter = processes.running((run.parent["pid"], run.parent["start"]))
+    try:
+        starter = processes.running(
+            (run.parent["pid"], run.parent["start"]), strict=True
+        )
+    except ValueError as error:
+        return ParentState(PARENT_UNKNOWN, command, parent_id, error=str(error))
     fallback = ParentState(
         PARENT_LIVE if starter else PARENT_ORPHANED, command, parent_id
     )
@@ -964,12 +1006,12 @@ def parent_state(run: Run, proc_locks: Path | None = None) -> ParentState:
             return ParentState(PARENT_UNKNOWN, command, parent_id, error=str(error))
         listed = run.id in _panel_runs(owner)
         resumable = owner["status"] != "done"
-    if not listed:
-        return fallback
     status = owner["status"]
+    if not listed:
+        return replace(fallback, status=status)
     if command == "flow" and status == "stopped":
         return ParentState(PARENT_LEAD, command, parent_id, status)
-    held = locks.lifetime_held(
+    held = parent_id != locked_parent and locks.lifetime_held(
         parent_id, run.env, locks.PROC_LOCKS if proc_locks is None else proc_locks
     )
     if starter or held:
@@ -1026,7 +1068,11 @@ def parent_next(state: ParentState) -> str | None:
         if state.command == "flow":
             return f"emb flow --resume {state.id}"
         return f"emb panel --recover {state.id}"
-    if state.state == PARENT_UNKNOWN:
+    if (
+        state.state == PARENT_UNKNOWN
+        and state.id is not None
+        and state.command in ("flow", "panel")
+    ):
         return f"emb {state.command} --status {state.id}"
     return None
 

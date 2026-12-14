@@ -165,7 +165,9 @@ def advance_detached(run: Run, previous: str, head: str) -> None:
         verify_detached(run, head)
 
 
-def remove_detached(run: Run, *, dry_run: bool = False) -> bool:
+def remove_detached(
+    run: Run, *, dry_run: bool = False, remove_tmp: bool = True
+) -> bool:
     """Remove a clean detached worktree owned by a run.
 
     Use the expected tip after a review advance and the original base before
@@ -174,6 +176,7 @@ def remove_detached(run: Run, *, dry_run: bool = False) -> bool:
     Args:
         run: The recorded run, including its command environment.
         dry_run: Check the worktree without removing it.
+        remove_tmp: Also remove run-temporary files after worktree cleanup.
 
     Returns:
         Whether the worktree exists and is removable. Legacy read-only
@@ -188,7 +191,7 @@ def remove_detached(run: Run, *, dry_run: bool = False) -> bool:
     folder = Path(run.worktree)
     entry = _detached_entry(run)
     if entry is None:
-        if not dry_run:
+        if not dry_run and remove_tmp:
             paths.remove_run_tmp_dir(run.id, run.env)
         return False
     if folder.exists():
@@ -203,5 +206,6 @@ def remove_detached(run: Run, *, dry_run: bool = False) -> bool:
             raise OSError(f"kept worktree {folder} with changes; to discard: {command}")
     if not dry_run:
         _git(run, run.common or run.repo, "worktree", "remove", "--", str(folder))
-        paths.remove_run_tmp_dir(run.id, run.env)
+        if remove_tmp:
+            paths.remove_run_tmp_dir(run.id, run.env)
     return True

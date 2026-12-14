@@ -26,19 +26,26 @@ END_WAIT = 2.0
 """Seconds to wait between SIGTERM and SIGKILL for processes and run scopes."""
 
 
-def _stat(pid: int) -> tuple[int, int] | None:
-    """Return a process's parent id and start time; `None` if gone or a zombie."""
+def _stat(pid: int, *, strict: bool = False) -> tuple[int, int] | None:
+    """Read a process's parent and start time, with optional probe errors."""
     try:
         text = (PROC / str(pid) / "stat").read_text()
-    except OSError:
-        return None
-    # The command name is in parentheses and may hold spaces or `)`.
-    fields = text[text.rfind(")") + 2 :].split()
-    try:
+        # The command name is in parentheses and may hold spaces or `)`.
+        _, end, suffix = text.rpartition(")")
+        fields = suffix.split()
+        if not end:
+            raise ValueError("missing command name")
+        parent, start = int(fields[1]), int(fields[19])
         if fields[0] in ("Z", "X"):
             return None
-        return int(fields[1]), int(fields[19])
-    except IndexError, ValueError:
+        return parent, start
+    except FileNotFoundError, ProcessLookupError:
+        return None
+    except (OSError, IndexError, ValueError) as error:
+        if strict:
+            raise ValueError(
+                f"cannot read process identity of PID {pid}: {error}"
+            ) from error
         return None
 
 
@@ -81,9 +88,12 @@ def current() -> Process | None:
     return None if found is None else (pid, found[1])
 
 
-def running(process: Process) -> bool:
-    """Return whether the same process is still running."""
-    found = _stat(process[0])
+def running(process: Process, *, strict: bool = False) -> bool:
+    """Return whether the same process is still running.
+
+    With `strict`, an unreadable or invalid process identity raises ValueError.
+    """
+    found = _stat(process[0], strict=strict)
     return found is not None and found[1] == process[1]
 
 

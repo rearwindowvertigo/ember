@@ -108,6 +108,49 @@ def test_missing_run(env: dict[str, str]) -> None:
         record.load("codex-20260101-120000-000000", env)
 
 
+def test_acknowledgement_round_trips_and_old_records_load(env: dict[str, str]) -> None:
+    closed = replace(_run(env), status=record.CLOSED)
+    record.save(closed)
+    old = record.load(closed.id, env)
+    assert old.acknowledged_at is None and old.acknowledgement_reason is None
+    assert not old.shutdown_warnings
+    acknowledged = replace(
+        closed,
+        acknowledged_at=0,
+        acknowledgement_reason="The parent flow is done.",
+        shutdown_warnings=("Review the worker's remaining processes.",),
+    )
+    record.save(acknowledged)
+    assert record.load(closed.id, env) == acknowledged
+    assert record.load(closed.id, env).to_json()["acknowledged_at"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("status", "at", "reason"),
+    [
+        (record.WAITING, 15, "Parent ended"),
+        (record.CLOSED, None, "Parent ended"),
+        (record.CLOSED, 15, None),
+        (record.CLOSED, 15, " "),
+        (record.CLOSED, -1, "Parent ended"),
+        (record.CLOSED, float("inf"), "Parent ended"),
+        (record.CLOSED, True, "Parent ended"),
+    ],
+)
+def test_rejects_invalid_acknowledgement(
+    env: dict[str, str], status: str, at: object, reason: str | None
+) -> None:
+    run = _run(env)
+    data = {
+        **run.to_json(),
+        "status": status,
+        "acknowledged_at": at,
+        "acknowledgement_reason": reason,
+    }
+    with pytest.raises(record.RecordError, match="invalid acknowl"):
+        record.from_json(data, run.folder, env)
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [

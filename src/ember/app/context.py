@@ -538,6 +538,49 @@ class AppContext(QObject):
 
     # Actions
 
+    def preview_orphan_close(
+        self,
+        run_id: str,
+        done: Callable[[run_core.OrphanClosePreview], None],
+        failed: Callable[[Exception], None],
+    ) -> None:
+        """Read the confirmation details on the task runner."""
+        env = self.env
+
+        def refused(error: Exception) -> None:
+            self.runs.reload()
+            self.flows.reload()
+            failed(error)
+
+        self.tasks.run(
+            lambda: run_core.Core(env).orphan_close_preview(run_id), done, refused
+        )
+
+    def acknowledge_orphan(
+        self,
+        preview: run_core.OrphanClosePreview,
+        done: Callable[[run_core.OrphanCloseReport], None],
+        failed: Callable[[Exception], None],
+    ) -> None:
+        """Close a confirmed orphan, report cleanup warnings and reload."""
+        env = self.env
+
+        def close() -> run_core.OrphanCloseReport:
+            core = run_core.Core(env, out=io.StringIO(), err=io.StringIO())
+            return core.acknowledge_orphan(preview)
+
+        def closed(report: run_core.OrphanCloseReport) -> None:
+            self.runs.reload()
+            self.flows.reload()
+            done(report)
+
+        def refused(error: Exception) -> None:
+            self.runs.reload()
+            self.flows.reload()
+            failed(error)
+
+        self.tasks.run(close, closed, refused)
+
     def run_command(self, parent: QWidget, command: str) -> bool:
         """Ask before running a command in the owner's terminal (design J5).
 

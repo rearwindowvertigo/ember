@@ -136,6 +136,7 @@ SESSION_STATES = (LIVE, DEAD, MISSING)
 """The values of `session_state` in `--status`."""
 
 DriverLoader = Callable[[str], Driver]
+_Session = tuple[str, int | None]
 
 
 class RunError(Exception):
@@ -156,6 +157,38 @@ class RunError(Exception):
         self.code = code
         self.variant = variant
         self.context = context
+
+
+@dataclass(frozen=True)
+class OrphanClosePreview:
+    """The run, ownership and session observed for an owner's confirmation."""
+
+    run: Run
+    parent: record.ParentState
+    session: _Session | None
+    refusal: RunError | None = None
+
+    @property
+    def reason(self) -> str:
+        """Return why the parent no longer holds this run."""
+        if self.parent.status == "done":
+            return f"The parent {self.parent.command} is done."
+        if self.parent.status is not None:
+            return (
+                f"The parent {self.parent.command} no longer lists this run "
+                "for collection."
+            )
+        if self.parent.id is not None:
+            return "The parent record is missing and its starting process has ended."
+        return "The parent process has ended."
+
+
+@dataclass(frozen=True)
+class OrphanCloseReport:
+    """Process warnings from the close and file warnings from this cleanup."""
+
+    shutdown_warnings: tuple[str, ...]
+    cleanup_warnings: tuple[str, ...]
 
 
 def abandon_start(run: Run, *, dry_run: bool = False) -> Run:
@@ -203,7 +236,7 @@ def abandon_start(run: Run, *, dry_run: bool = False) -> Run:
     return failed
 
 
-def _session_details(run_id: str, env: Mapping[str, str]) -> tuple[str, int | None]:
+def _session_details(run_id: str, env: Mapping[str, str]) -> _Session:
     """Read a session and its live pane PID, propagating probe failures."""
     if not tmux.exists(run_id, env=env, strict=True):
         return MISSING, None
@@ -3578,10 +3611,13 @@ class Core:
                 self._end_session(run, command_locked=True)
                 return exits.OK
             if run.status == record.CLOSED:
+                acknowledged = run.acknowledged_at is not None
+                if acknowledged:
+                    self._check_close_session(run, session=self._verified_session(run))
                 self._end_preparation(run)
-                self._remove_detached(run, command_locked=True)
-                self._remove_run_tmp(run)
-                self._say(f"closed {run_id}")
+                self._finish_close(
+                    run, command_locked=True, strict_session=acknowledged
+                )
                 return exits.OK
             if run.turn_state == record.SENT and (
                 run.last_variant == "uncertain" or run.status == record.FAILED
@@ -3616,91 +3652,270 @@ class Core:
             self._end_session(run, command_locked=True)
         return exits.OK
 
+    def orphan_close_preview(self, run_id: str) -> OrphanClosePreview:
+        """Read an orphan's current state without changing it."""
+        run = self._load(run_id)
+        parent = self._orphan_parent(run)
+        session = None
+        try:
+            session = self._verified_session(run)
+            self._check_settled(run)
+            self._check_close_session(run, session=session)
+        except RunError as error:
+            return OrphanClosePreview(run, parent, session, error)
+        return OrphanClosePreview(run, parent, session)
+
+    def acknowledge_orphan(self, preview: OrphanClosePreview) -> OrphanCloseReport:
+        """Close the confirmed orphan under its parent's and its own locks."""
+        if preview.refusal is not None:
+            raise preview.refusal
+        confirmed = preview.run
+
+        with self._orphan_parent_lock(confirmed) as locked_parent:
+
+            def verify(run: Run) -> None:
+                if run.parent == confirmed.parent:
+                    if (
+                        run.acknowledged_at is not None
+                        and run.started_at == confirmed.started_at
+                    ):
+                        # A previous attempt saved the acknowledgement.
+                        return
+                    parent = self._orphan_parent(run, locked_parent)
+                    if run == confirmed and parent == preview.parent:
+                        return
+                raise RunError(
+                    exits.REFUSED,
+                    f"{run.id} or its parent changed since confirmation. "
+                    "Open Move to Finished again to review its current state.",
+                )
+
+            return self._close_settled(
+                confirmed.id,
+                precondition=verify,
+                expected_session=preview.session,
+                acknowledgement=preview.reason,
+            )
+
+    def _orphan_parent(
+        self, run: Run, locked_parent: str | None = None
+    ) -> record.ParentState:
+        """Read a run's ownership and explain why a parent still holds it."""
+        parent = record.parent_state(run, locked_parent=locked_parent)
+        if parent.state == record.PARENT_ORPHANED:
+            return parent
+        reference = " ".join(part for part in (parent.command, parent.id) if part)
+        if parent.state == record.PARENT_UNKNOWN:
+            reason = f"Cannot verify parent {reference}. {parent.error}"
+        elif wait := record.parent_wait(parent):
+            reason = f"Run {run.id} is {wait}."
+        elif parent.state == record.PARENT_LIVE:
+            reason = f"The parent {reference} still holds {run.id}."
+        elif run.status not in record.OPEN:
+            reason = f"Run {run.id} is already {run.status}."
+        else:
+            reason = f"Run {run.id} has no recorded parent."
+        if command := record.parent_next(parent):
+            reason += f"\n\n{command}"
+        raise RunError(exits.REFUSED, reason, run=run.id)
+
+    @contextlib.contextmanager
+    def _orphan_parent_lock(self, run: Run) -> Iterator[str | None]:
+        """Guard close against a parent starting or resuming."""
+        from ember.flows import command as flow_command
+        from ember.flows import lock as flow_lock
+        from ember.flows import record as flows
+        from ember.panels import record as panels
+
+        parent = run.parent or {}
+        command, parent_id = parent.get("command"), parent.get("id")
+        if parent_id is None:
+            yield None
+            return
+        locked_parent = None
+        with contextlib.ExitStack() as stack:
+            try:
+                if command == "flow" and flows.is_flow_id(parent_id):
+                    folder = flows.folder(parent_id, self.env)
+                    try:
+                        folder.stat()
+                    except FileNotFoundError:
+                        pass  # A pruned flow has no lifecycle file to lock.
+                    else:
+                        stack.enter_context(
+                            flow_command.lifecycle(parent_id, self.env, blocking=False)
+                        )
+                        flow = flows.load(parent_id, self.env)
+                        if flow_command._starting(flow, self.env):
+                            raise RunError(
+                                exits.REFUSED,
+                                f"The runner for {parent_id} is starting. "
+                                "Review the run again after the parent updates.",
+                            )
+                    stack.enter_context(flow_lock.hold(parent_id, self.env))
+                    locked_parent = parent_id
+                elif command == "panel" and panels.is_panel_id(parent_id):
+                    stack.enter_context(panels.hold(parent_id, self.env))
+                    locked_parent = parent_id
+            except (flow_lock.Busy, panels.Busy) as error:
+                raise RunError(
+                    exits.REFUSED,
+                    f"The parent {parent_id} is busy. "
+                    "Review the run again after the parent updates.",
+                ) from error
+            except (
+                flow_lock.LockError,
+                flows.FlowError,
+                panels.LockError,
+                OSError,
+                ValueError,
+            ) as error:
+                raise RunError(
+                    exits.REFUSED, f"Cannot verify parent {parent_id}. {error}"
+                ) from error
+            yield locked_parent
+
     def close_settled(
         self,
         run_id: str,
         *,
         precondition: Callable[[Run], None] | None = None,
         terminal_changes: Callable[[Run], Mapping[str, object]] | None = None,
+        expected_session: _Session | None = None,
     ) -> int:
         """Close a settled run without force under its command and record locks.
 
         The callbacks receive the fresh record before any close effects. The
         precondition can refuse on changed ownership or work. Terminal changes
-        are saved with the close. Retrying a closed run can finish tmp cleanup.
+        are saved with the close. If supplied, the session must match the
+        one confirmed by the owner. Retrying a closed run can finish cleanup.
         """
+        self._close_settled(
+            run_id,
+            precondition=precondition,
+            terminal_changes=terminal_changes,
+            expected_session=expected_session,
+        )
+        return exits.OK
+
+    def _close_settled(
+        self,
+        run_id: str,
+        *,
+        precondition: Callable[[Run], None] | None,
+        expected_session: _Session | None,
+        terminal_changes: Callable[[Run], Mapping[str, object]] | None = None,
+        acknowledgement: str | None = None,
+    ) -> OrphanCloseReport:
         run = self._load(run_id)
         with self._turn_lock(run_id, "close"):
             with record.record_lock(run):
                 run = self._load(run_id)
-                settled = record.COLLECTED if run.read_only else record.COMMITTED
+                self._check_settled(run)
+                session = self._verified_session(run)
                 if (
-                    run.status not in (record.WAITING, record.FAILED, record.CLOSED)
-                    or run.turn == 0
-                    or run.turn_state != settled
-                    or run.last_variant == "uncertain"
-                    or (
-                        run.preparation is not None and run.preparation["state"] != "ok"
-                    )
+                    expected_session is not None
+                    and run.status != record.CLOSED
+                    and session != expected_session
                 ):
                     raise RunError(
                         exits.REFUSED,
-                        f"turn {run.turn} of {run_id} is not settled "
-                        f"({run.status}, {run.turn_state or 'unstarted'})",
-                        "collected"
-                        if run.turn_state == record.COLLECTED and not run.read_only
-                        else None,
+                        f"The session of {run_id} changed since confirmation. "
+                        "Open Move to Finished again to review its current state.",
                         run=run_id,
                     )
-                if run.owner_wait:
-                    raise RunError(
-                        exits.REFUSED,
-                        f"{run_id} is waiting for an owner decision",
-                        run=run_id,
-                    )
-                if self._needs_collection(run):
-                    raise RunError(
-                        exits.REFUSED,
-                        f"turn {run.turn} of {run_id} still needs result collection",
-                        "complete" if run.status != record.CLOSED else None,
-                        run=run_id,
-                    )
-                try:
-                    session = _session_details(run_id, self.env)
-                except (tmux.TmuxError, paths.RuntimeDirError, OSError) as error:
-                    raise RunError(
-                        exits.SESSION_GONE,
-                        f"cannot verify the session of {run_id}: {error}",
-                        run=run_id,
-                    ) from error
-                if session[0] == LIVE:
-                    if run.status == record.CLOSED:
-                        raise RunError(
-                            exits.REFUSED,
-                            f"the session of closed run {run_id} is still running",
-                            run=run_id,
-                        )
-                    self._check_close_session(run)
                 if precondition is not None:
                     precondition(run)
+                self._check_close_session(run, session=session)
                 if run.status != record.CLOSED:
                     changes: dict[str, Any] = dict(
                         terminal_changes(run) if terminal_changes is not None else {}
                     )
-                    self._stop_session(run, session=session)
+                    shutdown = self._stop_session(run, session=session)
                     now = time.time()
                     changes.update(
                         status=record.CLOSED,
                         ended_at=run.ended_at if run.ended_at is not None else now,
                         updated_at=now,
                     )
+                    if acknowledgement is not None:
+                        changes.update(
+                            acknowledgement_reason=acknowledgement,
+                            acknowledged_at=now,
+                            shutdown_warnings=shutdown,
+                        )
                     run = replace(run, **changes)
                     record.save(run)
-            self._finish_close(run, command_locked=True, strict_session=True)
-        return exits.OK
+            cleanup = self._finish_close(run, command_locked=True, strict_session=True)
+        return OrphanCloseReport(run.shutdown_warnings, cleanup)
 
-    def _check_close_session(self, run: Run) -> None:
-        """Require an idle live session without foreign messages."""
+    def _check_settled(self, run: Run) -> None:
+        """Refuse an unstarted run, unfinished collection or an owner wait."""
+        if run.owner_wait:
+            raise RunError(
+                exits.REFUSED,
+                f"{run.id} is waiting for an owner decision",
+                run=run.id,
+            )
+        if (
+            run.last_variant == "uncertain"
+            or run.last_reason == "capacity retry delivery is uncertain; ask the lead"
+        ):
+            raise RunError(
+                exits.REFUSED,
+                f"delivery of turn {run.turn} of {run.id} is uncertain",
+                "uncertain",
+                run=run.id,
+            )
+        settled = record.COLLECTED if run.read_only else record.COMMITTED
+        if (
+            run.status not in (record.WAITING, record.FAILED, record.CLOSED)
+            or run.turn <= 0
+            or run.turn_state != settled
+            or (run.preparation is not None and run.preparation["state"] != "ok")
+        ):
+            raise RunError(
+                exits.REFUSED,
+                f"turn {run.turn} of {run.id} is not settled "
+                f"({run.status}, {run.turn_state or 'unstarted'})",
+                "collected"
+                if run.turn_state == record.COLLECTED and not run.read_only
+                else None,
+                run=run.id,
+            )
+        if self._needs_collection(run):
+            raise RunError(
+                exits.REFUSED,
+                f"turn {run.turn} of {run.id} still needs result collection",
+                "complete" if run.status != record.CLOSED else None,
+                run=run.id,
+            )
+        if (
+            run.last_variant == "complete"
+            and self._saved_outcome(run).get("exit") is None
+        ):
+            raise RunError(
+                exits.REFUSED,
+                f"collection of turn {run.turn} of {run.id} was interrupted "
+                "and its completed outcome is unavailable",
+                run=run.id,
+            )
+
+    def _verified_session(self, run: Run) -> _Session:
+        """Read the session, reporting an inconclusive probe as a refusal."""
+        try:
+            return _session_details(run.id, self.env)
+        except (tmux.TmuxError, paths.RuntimeDirError, OSError) as error:
+            raise RunError(
+                exits.SESSION_GONE,
+                f"cannot verify the session of {run.id}: {error}",
+                run=run.id,
+            ) from error
+
+    def _check_close_session(
+        self, run: Run, *, session: _Session | None = None
+    ) -> None:
+        """Require an idle session without foreign messages before closing."""
         if run.turn_state == record.SENT:
             raise RunError(
                 exits.REFUSED,
@@ -3708,9 +3923,27 @@ class Core:
                 "close",
                 run=run.id,
             )
-        driver = self._optional_driver(run.engine)
+        driver = (
+            self._driver(run.engine)
+            if session is not None and run.engine == "opencode"
+            else self._optional_driver(run.engine)
+        )
         with self._engine_calls(run):
-            idle = driver.idle_state(run)
+            idle = (
+                driver.idle_state(run)
+                if session is None
+                else driver.close_activity(run, pane_live=session[0] == LIVE)
+            )
+        if idle is None:
+            if session is None or session[0] != LIVE:
+                return
+            idle = engines.IdleState(engines.UNKNOWN, "cannot verify the live pane")
+        if run.status == record.CLOSED:
+            raise RunError(
+                exits.REFUSED,
+                f"cannot confirm the session of closed run {run.id} has ended",
+                run=run.id,
+            )
         if idle.state != engines.IDLE:
             raise RunError(
                 exits.REFUSED,
@@ -3731,9 +3964,9 @@ class Core:
         self._finish_close(run, command_locked=command_locked)
 
     def _stop_session(
-        self, run: Run, *, session: tuple[str, int | None] | None = None
-    ) -> None:
-        """End the driver, pane, scope and recorded descendants."""
+        self, run: Run, *, session: _Session | None = None
+    ) -> tuple[str, ...]:
+        """End the engine and its processes, returning shutdown warnings."""
         self._end_preparation(run)
         # Record the tree before ending the pane. The scope also holds
         # descendants whose parent links to the pane have already broken.
@@ -3761,6 +3994,7 @@ class Core:
             if present:
                 tmux.kill(run.id, env=self.env)
         left = processes.end(found)
+        warnings = []
         if run.scoped:
             try:
                 scope_left = scopes.end(run.id, env=self.env)
@@ -3769,36 +4003,59 @@ class Core:
                     | set(scope_left)
                 )
             except scopes.ScopeError as error:
-                self._warn(
+                warning = (
                     f"WARNING: cannot end scope {scopes.unit(run.id)}: {error}; "
                     f"end it with systemctl --user kill {scopes.unit(run.id)}"
                 )
+                self._warn(warning)
+                warnings.append(warning)
         if left:
-            self._warn(
+            warning = (
                 f"emb run: {run.id}: processes still running after SIGKILL: "
                 + ", ".join(str(pid) for pid in left)
             )
+            self._warn(warning)
+            warnings.append(
+                warning + "\nInspect the listed processes and stop any still "
+                "belonging to this run."
+            )
+        return tuple(warnings)
 
     def _finish_close(
         self, run: Run, *, command_locked: bool, strict_session: bool = False
-    ) -> None:
+    ) -> tuple[str, ...]:
         """Remove eligible detached or temporary files after the terminal save."""
-        self._remove_detached(
+        detached = self._remove_detached(
             run, command_locked=command_locked, strict_session=strict_session
         )
-        self._remove_run_tmp(run)
+        temporary = self._remove_run_tmp(run, allow_legacy_id=strict_session)
         self._say(f"closed {run.id}")
+        return tuple(warning for warning in (detached, temporary) if warning)
 
-    def _remove_run_tmp(self, run: Run) -> None:
+    def _remove_run_tmp(self, run: Run, *, allow_legacy_id: bool = False) -> str | None:
         """Remove a closed run's temporary folder and report removal errors."""
         try:
-            paths.remove_run_tmp_dir(run.id, self.env)
+            if run.acknowledged_at is not None:
+                paths.remove_run_tmp_dir(run.id, self.env, require_owner=True)
+            else:
+                paths.remove_run_tmp_dir(run.id, self.env)
+        except ValueError:
+            # Older ids can be valid record names without a temporary suffix.
+            if not allow_legacy_id:
+                raise
         except OSError as error:
-            self._warn(f"WARNING: run {run.id}: {error}")
+            folder = paths.run_tmp_dir(run.id, self.env)
+            warning = (
+                f"WARNING: run {run.id}: could not remove temporary files "
+                f"at {folder}: {error}"
+            )
+            self._warn(warning)
+            return warning
+        return None
 
     def _remove_detached(
         self, run: Run, *, command_locked: bool = False, strict_session: bool = False
-    ) -> None:
+    ) -> str | None:
         unstarted = (
             run.preparation is not None
             and run.turn == 0
@@ -3809,7 +4066,7 @@ class Core:
             )
         )
         if not unstarted and (not run.read_only or not run.detached):
-            return
+            return None
         command_lock = (
             contextlib.nullcontext()
             if command_locked
@@ -3824,11 +4081,17 @@ class Core:
                 with self._worktree_lock(Path(run.common or run.repo)):
                     if unstarted:
                         self._remove_unstarted(run)
+                    elif strict_session:
+                        # The guarded close reports temporary cleanup separately.
+                        worktrees.remove_detached(run, remove_tmp=False)
                     else:
                         worktrees.remove_detached(run)
         except (RunError, record.RecordError, OSError) as error:
             kind = "run" if unstarted else "read-only run"
-            self._warn(f"WARNING: {kind} {run.id}: {error}")
+            warning = f"WARNING: {kind} {run.id}: {error}"
+            self._warn(warning)
+            return warning.partition("; to discard: ")[0]
+        return None
 
     def _end_preparation(self, run: Run) -> None:
         """End a preparation group whose recorded process identity still matches."""
