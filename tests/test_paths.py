@@ -563,6 +563,23 @@ def test_ensure_run_tmp_dir_sets_private_modes(home: Path) -> None:
     assert _mode(parent) == 0o777
 
 
+def test_failed_run_tmp_marker_does_not_occupy_the_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = "codex-20260101-000000-aabbcc"
+
+    def fail(fd: int, mode: int) -> None:
+        os.write(fd, b"partial")
+        raise OSError("quota exceeded")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fchmod", fail)
+        with pytest.raises(OSError, match="quota exceeded"):
+            paths.ensure_run_tmp_dir(run_id, base=tmp_path)
+    folder = paths.ensure_run_tmp_dir(run_id, base=tmp_path)
+    assert (folder / paths.RUN_TMP_OWNER).read_text() == run_id
+
+
 @pytest.mark.parametrize("kind", ["folder", "file", "symlink", "dangling"])
 def test_ensure_run_tmp_dir_refuses_existing_entries(
     home: Path, tmp_path: Path, kind: str

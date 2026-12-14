@@ -970,10 +970,12 @@ def parent_state(
             (run.parent["pid"], run.parent["start"]), strict=True
         )
     except ValueError as error:
-        return ParentState(PARENT_UNKNOWN, command, parent_id, error=str(error))
-    fallback = ParentState(
-        PARENT_LIVE if starter else PARENT_ORPHANED, command, parent_id
-    )
+        starter = None
+        fallback = ParentState(PARENT_UNKNOWN, command, parent_id, error=str(error))
+    else:
+        fallback = ParentState(
+            PARENT_LIVE if starter else PARENT_ORPHANED, command, parent_id
+        )
     if parent_id is None or command not in ("flow", "panel"):
         return fallback
     if command == "flow":
@@ -1016,6 +1018,8 @@ def parent_state(
     )
     if starter or held:
         return ParentState(PARENT_LIVE, command, parent_id, status)
+    if starter is None:
+        return replace(fallback, status=status)
     if not resumable:
         return ParentState(PARENT_ORPHANED, command, parent_id, status)
     ended = owner.get("ended_at") is not None

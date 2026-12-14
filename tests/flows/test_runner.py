@@ -3458,6 +3458,23 @@ def test_hand_merged_conflict_is_recorded_as_merged_on_resume(
     assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
 
 
+def test_hand_merge_leaves_another_runs_temporary_files(h: Harness) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    other_id = f"codex-20000101-000000-{writer.id.rsplit('-', 1)[1]}"
+    temporary = paths.ensure_run_tmp_dir(other_id, h.env)
+    note = temporary / "notes"
+    note.write_text("other run")
+    landing = _merge_by_hand(h, flow)
+
+    resumed = h.run()
+    task = resumed["tasks"][1]
+    assert resumed["status"] == "done" and task["merge_commit"] == landing
+    assert runs.load(writer.id, h.env).status == runs.CLOSED
+    assert note.read_text() == "other run"
+    assert str(temporary) in task["cleanup"][0]["diagnostics"]
+
+
 @pytest.mark.parametrize("locked", [False, True])
 def test_hand_merge_closes_writer_with_retained_worktree(
     h: Harness, locked: bool

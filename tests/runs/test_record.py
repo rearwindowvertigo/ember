@@ -4,10 +4,11 @@ import stat
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
-from ember import paths
+from ember import paths, processes
 from ember.flows import plan
 from ember.flows import record as flows
 from ember.panels import members as panel_members
@@ -740,6 +741,21 @@ def test_flow_parent_state(
         flow["id"] if expected == record.PARENT_LEAD else None
     )
     assert record.orphaned(run) is (expected == record.PARENT_ORPHANED)
+
+
+def test_stopped_flow_owns_listed_writer_with_unreadable_starter(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow = _flow(env, tmp_path, "stopped")
+    run = _flow_run(env, flow, record.WAITING)
+    monkeypatch.setattr(
+        processes, "running", Mock(side_effect=ValueError("unreadable"))
+    )
+    assert record.parent_state(run).state == record.PARENT_UNKNOWN
+    flow["tasks"][0]["writer_run"] = run.id
+    flows.save(flow, env)
+    assert record.waiting_for_flow(run) == flow["id"]
+    assert not record.orphaned(run)
 
 
 @pytest.mark.parametrize("key", ["run", "preparation_run"])

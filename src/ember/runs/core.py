@@ -4028,27 +4028,27 @@ class Core:
         detached = self._remove_detached(
             run, command_locked=command_locked, strict_session=strict_session
         )
-        temporary = self._remove_run_tmp(run, allow_legacy_id=strict_session)
+        temporary = self._remove_run_tmp(run, guarded=strict_session)
         self._say(f"closed {run.id}")
         return tuple(warning for warning in (detached, temporary) if warning)
 
-    def _remove_run_tmp(self, run: Run, *, allow_legacy_id: bool = False) -> str | None:
+    def _remove_run_tmp(self, run: Run, *, guarded: bool = False) -> str | None:
         """Remove a closed run's temporary folder and report removal errors."""
         try:
-            if run.acknowledged_at is not None:
+            if guarded:
                 paths.remove_run_tmp_dir(run.id, self.env, require_owner=True)
             else:
                 paths.remove_run_tmp_dir(run.id, self.env)
         except ValueError:
             # Older ids can be valid record names without a temporary suffix.
-            if not allow_legacy_id:
+            if not guarded:
                 raise
         except OSError as error:
-            folder = paths.run_tmp_dir(run.id, self.env)
-            warning = (
-                f"WARNING: run {run.id}: could not remove temporary files "
-                f"at {folder}: {error}"
-            )
+            reason = str(error)
+            if guarded:
+                folder = paths.run_tmp_dir(run.id, self.env)
+                reason = f"could not remove temporary files at {folder}: {error}"
+            warning = f"WARNING: run {run.id}: {reason}"
             self._warn(warning)
             return warning
         return None

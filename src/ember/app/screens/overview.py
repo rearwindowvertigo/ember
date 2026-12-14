@@ -397,7 +397,13 @@ class _OverviewDialog(QDialog):
     """A selectable report with a screen-height-capped scroll area."""
 
     def __init__(
-        self, title: str, text: str, parent: QWidget, *, action: str | None = None
+        self,
+        title: str,
+        text: str,
+        parent: QWidget,
+        *,
+        action: str | None = None,
+        orphan: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
@@ -410,10 +416,10 @@ class _OverviewDialog(QDialog):
         self.report.setTextFormat(Qt.TextFormat.PlainText)
         self.report.setWordWrap(True)
         self.report.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.report.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-            | Qt.TextInteractionFlag.TextSelectableByKeyboard
-        )
+        selection = Qt.TextInteractionFlag.TextSelectableByMouse
+        if orphan:
+            selection |= Qt.TextInteractionFlag.TextSelectableByKeyboard
+        self.report.setTextInteractionFlags(selection)
         self.report.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
@@ -436,9 +442,10 @@ class _OverviewDialog(QDialog):
         available = self.screen().availableGeometry()
         width = min(
             max(680, self.fontMetrics().horizontalAdvance(title) + 100),
-            max(360, parent.window().width()),
             available.width() - 80,
         )
+        if orphan:
+            width = min(width, max(360, parent.window().width()))
         margins = layout.contentsMargins()
         overhead = (
             margins.top()
@@ -1941,7 +1948,7 @@ class OverviewScreen(QWidget):
         action: tuple[str, Callable[[], None]] | None = None,
     ) -> None:
         dialog = _OverviewDialog(
-            title, report, self, action=action[0] if action else None
+            title, report, self, action=action[0] if action else None, orphan=True
         )
         self._orphan_dialog = dialog
 

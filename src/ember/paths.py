@@ -255,7 +255,14 @@ def ensure_run_tmp_dir(
         os.mkdir(folder.name, mode=DIR_MODE, dir_fd=fd)
         os.chmod(folder.name, DIR_MODE, dir_fd=fd, follow_symlinks=False)
         with _open_tmp_dir(folder.name, dir_fd=fd) as directory:
-            _write_run_tmp_owner(directory, run_id)
+            try:
+                _write_run_tmp_owner(directory, run_id)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    entry = os.stat(folder.name, dir_fd=fd, follow_symlinks=False)
+                    if os.path.samestat(entry, os.fstat(directory)):
+                        os.rmdir(folder.name, dir_fd=fd)
+                raise
     finally:
         os.close(fd)
     return folder
@@ -316,9 +323,14 @@ def _write_run_tmp_owner(directory: int, run_id: str) -> None:
         FILE_MODE,
         dir_fd=directory,
     )
-    with os.fdopen(marker, "wb") as owner:
-        os.fchmod(owner.fileno(), FILE_MODE)
-        owner.write(run_id.encode("utf-8"))
+    try:
+        with os.fdopen(marker, "wb") as owner:
+            os.fchmod(owner.fileno(), FILE_MODE)
+            owner.write(run_id.encode("utf-8"))
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(RUN_TMP_OWNER, dir_fd=directory)
+        raise
 
 
 def _remove_tmp_entry(directory: int, name: str) -> None:
