@@ -193,21 +193,43 @@ def new_session(
     )  # fmt: skip
 
 
-def exists(name: str, *, env: Mapping[str, str] | None = None) -> bool:
+def exists(
+    name: str, *, env: Mapping[str, str] | None = None, strict: bool = False
+) -> bool:
     """Return whether a session exists.
 
     Args:
         name: The session name.
         env: The environment; `None` reads `os.environ`.
+        strict: Require a tmux diagnostic confirming absence on a nonzero exit.
 
     Returns:
         `True` if the server has a session of exactly that name; `False` if
         it has none or no server is running.
 
     Raises:
-        TmuxError: The name is not valid, or tmux is missing or timed out.
+        TmuxError: The name is not valid, tmux is missing or timed out, or a
+            strict query failed without confirming absence.
     """
-    return _run(["has-session", "-t", _session(name)], env, check=False).returncode == 0
+    target = _session(name)
+    result = _run(["has-session", "-t", target], env, check=False)
+    if result.returncode == 0:
+        return True
+    if not strict:
+        return False
+    message = result.stderr.strip()
+    if result.returncode == 1 and (
+        message in (f"can't find session: {name}", f"can't find session: {target}")
+        or message.startswith("no server running on ")
+        or (
+            message.startswith("error connecting to ")
+            and message.endswith((" (No such file or directory)", " (No such file)"))
+        )
+    ):
+        return False
+    raise TmuxError(
+        f"tmux has-session failed: {message or f'exit {result.returncode}'}"
+    )
 
 
 def send_text(name: str, text: str, *, env: Mapping[str, str] | None = None) -> None:

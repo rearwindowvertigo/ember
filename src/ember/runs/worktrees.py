@@ -127,7 +127,7 @@ def _status(run: Run, *, ignored: bool = False) -> str:
     )
 
 
-def _hidden_index_changes(run: Run) -> bool:
+def hidden_index_changes(run: Run) -> bool:
     """Report index flags that can hide changes from Git status."""
     entries = _git(run, run.worktree, "ls-files", "-v", "-z").split("\0")
     return any(item and (item[0] == "S" or item[0].islower()) for item in entries)
@@ -141,7 +141,7 @@ def verify_detached(run: Run, head: str) -> None:
     actual = _detached_head(run, entry)
     if actual != head:
         raise OSError(f"{run.worktree} is at {actual}, expected {head}")
-    if _status(run) or _hidden_index_changes(run):
+    if _status(run) or hidden_index_changes(run):
         raise OSError(f"{run.worktree} has worktree or index changes")
 
 
@@ -197,7 +197,7 @@ def remove_detached(run: Run, *, dry_run: bool = False) -> bool:
         if (
             actual != (run.expected_head or run.base)
             or _status(run, ignored=run.preserve_ignored)
-            or (flow and _hidden_index_changes(run))
+            or (flow and hidden_index_changes(run))
         ):
             command = shlex.join(["git", "worktree", "remove", "--force", str(folder)])
             raise OSError(f"kept worktree {folder} with changes; to discard: {command}")

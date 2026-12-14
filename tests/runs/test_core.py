@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import os
@@ -1891,7 +1892,8 @@ def test_recovery_completes_result_after_commit_handling(
     read_only: bool,
     completion: str,
 ) -> None:
-    core_ = _core(env)
+    driver = _driver(env)
+    core_ = _core(env, driver)
     original = core_._record_exit
     stopped = False
 
@@ -1905,17 +1907,21 @@ def test_recovery_completes_result_after_commit_handling(
         return original(run, code, message, **changes)
 
     monkeypatch.setattr(core_, "_record_exit", stop_once)
-    assert (
-        _start(
-            core_, repo, _brief(tmp_path, "Task\n@reply done\n"), read_only=read_only
-        )
-        == 74
-    )
+    text = "Task\n@reply done\n" if read_only else "Task\n@write a value\n@reply done\n"
+    assert _start(core_, repo, _brief(tmp_path, text), read_only=read_only) == 74
     run_id = _run_id(capsys.readouterr().out)
     run = record.load(run_id, env)
     assert run.turn_state == (record.COLLECTED if read_only else record.COMMITTED)
     before = record.load_outcome(run, 1)
-    assert before["exit"] is None
+    assert before["exit"] is None and before["seconds"] is not None
+    temporary = paths.ensure_run_tmp_dir(run_id, env)
+    assert core_.execute(lambda: core_.close_settled(run_id)) == exits.REFUSED
+    diagnostics = capsys.readouterr().err
+    assert "still needs result collection" in diagnostics
+    assert f"next: emb run --recover {run_id} (finishes the saved turn)" in diagnostics
+    assert record.load(run_id, env) == run and record.load_outcome(run, 1) == before
+    assert temporary.is_dir() and not driver.closed
+    assert session_folder(tmp_path, run_id).exists() and Path(run.worktree).is_dir()
     if completion == "send":
         message = _brief(tmp_path, "@reply next\n", "next.md")
         assert core_.execute(lambda: core_.send(run_id, message)) == 0
@@ -3137,6 +3143,93 @@ def test_close_keeps_worktree_and_branch(
     assert core_.execute(lambda: core_.close(run_id)) == 0
     message = _brief(tmp_path, "more\n", "m.md")
     assert core_.execute(lambda: core_.send(run_id, message)) == 72
+
+
+def test_close_settled_checks_fresh_ownership_and_saves_terminal_changes(
+    tmp_path: Path,
+    env: dict[str, str],
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = _driver(env)
+    run_id = _started(tmp_path, env, repo, capsys, "Task\n@write a value", driver)
+    run = record.load(run_id, env)
+    temporary = paths.ensure_run_tmp_dir(run_id, env)
+    tmux.kill(run_id, env=env)
+    core_ = _core(env, driver)
+    command_lock = core_._turn_lock
+    parent = record.parent("gapcheck")
+    assert parent is not None
+
+    @contextlib.contextmanager
+    def parent_regains_run(name: str, variant: str | None = None) -> Iterator[None]:
+        record.update(run, {"parent": parent})
+        with command_lock(name, variant):
+            yield
+
+    def orphaned(current: record.Run) -> None:
+        with (
+            pytest.raises(RunError, match="another emb run command"),
+            command_lock(current.id),
+        ):
+            pytest.fail("command lock was released during the precondition")
+        if current.parent is not None:
+            raise RunError(exits.REFUSED, "a parent holds this run", run=current.id)
+
+    def terminal_changes(current: record.Run) -> Mapping[str, object]:
+        assert current.status == record.WAITING and current.commits == run.commits
+        return {"preserve_ignored": True}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(core_, "_turn_lock", parent_regains_run)
+        with pytest.raises(RunError, match="parent holds"):
+            core_.close_settled(
+                run_id, precondition=orphaned, terminal_changes=terminal_changes
+            )
+    assert temporary.exists() and driver.closed == []
+    fresh = record.load(run_id, env)
+    assert fresh.status == record.WAITING and not fresh.preserve_ignored
+    record.update(fresh, {"parent": None})
+
+    assert (
+        core_.close_settled(
+            run_id, precondition=orphaned, terminal_changes=terminal_changes
+        )
+        == 0
+    )
+    closed = record.load(run_id, env)
+    assert closed.status == record.CLOSED and closed.preserve_ignored
+    assert closed.commits == run.commits and closed.last_exit == run.last_exit
+    assert Path(run.worktree, "a").read_text() == "value\n"
+    assert git(repo, "branch", "--list", run.branch or "", env=env)
+    assert not temporary.exists()
+    assert core_.close_settled(run_id, terminal_changes=terminal_changes) == 0
+    assert driver.closed == [run_id]
+
+
+def test_close_settled_refuses_an_unreadable_pane(
+    tmp_path: Path,
+    env: dict[str, str],
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = _driver(env)
+    run_id = _started(tmp_path, env, repo, capsys, driver=driver)
+    temporary = paths.ensure_run_tmp_dir(run_id, env)
+
+    def denied(run_id: str, *, env: Mapping[str, str]) -> int:
+        raise tmux.TmuxError("cannot read the pane")
+
+    monkeypatch.setattr(tmux, "pane_pid", denied)
+    with pytest.raises(
+        RunError, match="cannot verify the session.*cannot read the pane"
+    ):
+        _core(env, driver).close_settled(run_id)
+    assert record.load(run_id, env).status == record.WAITING
+    assert driver.closed == [] and temporary.exists()
+    assert session_folder(tmp_path, run_id).exists()
 
 
 def test_close_ends_a_process_the_worker_detached(
@@ -5130,6 +5223,9 @@ def test_preparation_failure_keeps_tree_until_close(
     assert not session_folder(tmp_path, run_id).exists()
     next_line = core_.step(run, core.MISSING)[1]
     assert next_line is not None and next_line in output.err
+    with pytest.raises(RunError, match="unstarted"):
+        core_.close_settled(run_id)
+    assert Path(run.worktree).exists() and record.load(run_id, env) == run
     assert core_.execute(lambda: core_.close(run_id)) == 0
     assert not Path(run.worktree).exists()
     assert record.load(run_id, env).status == record.CLOSED

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -2217,6 +2218,7 @@ def started_writer(
                     model="gpt-5",
                     effort="low",
                     trailers=trailers,
+                    parent=runs.parent("flow", h.id),
                 )
             )
         )
@@ -2239,6 +2241,7 @@ def test_recover_writer_or_completed_merge(h: Harness, merged: bool) -> None:
         worktree=writer.worktree if merged else None,
         task_base=writer.base,
         merge_tip=head if merged else None,
+        merge_turn=writer.turn if merged else None,
         wave=1,
     )
     if merged:
@@ -2257,6 +2260,7 @@ def test_recover_writer_or_completed_merge(h: Harness, merged: bool) -> None:
     assert flow["tasks"][0]["status"] == "merged"
     assert len(flow["checks"]) == 1
     assert flow["tasks"][0]["merge_commit"] == flow["tip"]
+    assert runs.load(writer.id, h.env).status == runs.CLOSED
 
 
 def test_recover_closed_review_reply(h: Harness) -> None:
@@ -2505,13 +2509,35 @@ def test_successful_merge_with_cleanup_error_still_checks(
     assert len(flow["checks"]) == 1
 
 
-def test_recover_equivalent_containment_without_merge_commit(h: Harness) -> None:
+@pytest.mark.parametrize(
+    ("landing", "legacy"),
+    [("equivalent", True), ("equivalent", False), ("merge", False), ("squash", False)],
+)
+def test_recover_precontained_work_without_merge_commit(
+    h: Harness, landing: str, legacy: bool
+) -> None:
     h.create(check=[sys.executable, "-c", "print('checked')"])
     flow, writer = started_writer(h)
     worktree = Path(flow["worktree"])
-    (worktree / "a").write_text("value\n")
-    git(worktree, "add", "a", env=h.env)
-    git(worktree, "commit", "-m", "equivalent change", env=h.env)
+    assert writer.expected_head
+    if landing == "merge":
+        git(worktree, "merge", "--no-ff", "--no-edit", writer.expected_head, env=h.env)
+    elif landing == "squash":
+        assert writer.branch
+        repo = branches.open_repository(worktree, h.env, "merge")
+        commit, _ = branches._merge(
+            repo,
+            writer.branch,
+            flow["branch"],
+            worktree,
+            "pass",
+            flow["tasks"][0]["subject"],
+        )
+        assert commit is not None
+    else:
+        (worktree / "a").write_text("value\n")
+        git(worktree, "add", "a", env=h.env)
+        git(worktree, "commit", "-m", "equivalent change", env=h.env)
     flow["tasks"][0].update(
         status="merging",
         writer_run=writer.id,
@@ -2520,6 +2546,9 @@ def test_recover_equivalent_containment_without_merge_commit(h: Harness) -> None
         task_base=writer.base,
         head=writer.expected_head,
         merge_tip=writer.expected_head,
+        merge_target_tip=None
+        if legacy
+        else git(worktree, "rev-parse", "HEAD", env=h.env),
         wave=1,
     )
     record.save(flow, h.env)
@@ -3232,6 +3261,8 @@ def test_recover_squash_after_target_edit_with_noncolon_worker_separator(
         task_base=writer.base,
         head=writer.expected_head,
         merge_tip=writer.expected_head,
+        merge_target_tip=flow["tip"],
+        merge_turn=writer.turn,
         wave=1,
     )
     worktree = Path(flow["worktree"])
@@ -3348,7 +3379,12 @@ def _conflicted(h: Harness) -> dict[str, Any]:
         [
             task("a", text="@write README.md first"),
             task("b", text="@write README.md second"),
-        ]
+        ],
+        check=[
+            sys.executable,
+            "-c",
+            "from pathlib import Path; print(Path('README.md').read_text(), end='')",
+        ],
     )
     flow = h.run()
     assert [t["status"] for t in flow["tasks"]] == ["merged", "conflict"]
@@ -3382,13 +3418,597 @@ def test_conflict_reason_names_how_a_hand_merge_is_recorded(h: Harness) -> None:
     assert f"emb flow --lead {h.id} b --accept" in reason
 
 
-def test_hand_merged_conflict_is_recorded_as_merged_on_resume(h: Harness) -> None:
+@pytest.mark.parametrize("checkout_missing", [False, True])
+def test_hand_merged_conflict_is_recorded_as_merged_on_resume(
+    h: Harness, checkout_missing: bool
+) -> None:
     flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    assert writer.status == runs.WAITING and writer.turn_state == runs.COMMITTED
+    assert flow["tasks"][1]["merge_turn"] == writer.turn
+    tmux.kill(writer.id, env=h.env)
+    temporary = paths.ensure_run_tmp_dir(writer.id, h.env)
+    unrelated = h.tmp / "unrelated"
+    git(h.repo, "worktree", "add", "--detach", str(unrelated), env=h.env)
+    shutil.rmtree(unrelated)
+    repo = branches.open_repository(h.repo, h.env, "cleanup")
+    assert any(tree.path == unrelated and tree.prunable for tree in repo.worktrees())
+
     merge = _merge_by_hand(h, flow)
+    flow_tree = Path(flow["worktree"])
+    (flow_tree / "later.txt").write_text("after the landing\n")
+    git(flow_tree, "add", "later.txt", env=h.env)
+    git(flow_tree, "commit", "-m", "later commit", env=h.env)
+    later = git(flow_tree, "rev-parse", "HEAD", env=h.env)
+    if checkout_missing:
+        shutil.rmtree(writer.worktree)
     resumed = h.run()
     item = resumed["tasks"][1]
     assert item["status"] == "merged" and item["merge_commit"] == merge
     assert resumed["status"] == "done" and resumed["reason"] is None
+    assert resumed["tip"] == later
+    [cleanup] = item["cleanup"]
+    assert cleanup["action"] == "removed" and cleanup["run_status"] == runs.CLOSED
+    assert runs.load(writer.id, h.env).status == runs.CLOSED
+    assert not Path(writer.worktree).exists() and not temporary.exists()
+    assert writer.branch and repo.inspect_branch(writer.branch) is None
+    registered = repo.worktrees()
+    assert any(tree.path == unrelated and tree.prunable for tree in registered)
+    assert all(tree.path != Path(writer.worktree) for tree in registered)
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_hand_merge_closes_writer_with_retained_worktree(
+    h: Harness, locked: bool
+) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    checkout = Path(writer.worktree)
+    if locked:
+        git(h.repo, "worktree", "lock", str(checkout), env=h.env)
+    else:
+        (checkout / "README.md").write_text("uncommitted local changes\n")
+        (checkout / "local.txt").write_text("untracked evidence\n")
+    merge = _merge_by_hand(h, flow)
+    out = io.StringIO()
+    assert (
+        branches.cleanup(
+            flow["branch"],
+            branch=writer.branch,
+            directory=flow["worktree"],
+            as_json=True,
+            env=h.env,
+            core=lambda stream: h.factory(h.env, out=stream, err=stream),
+            out=out,
+        )
+        == 0
+    )
+    assert json.loads(out.getvalue())[0]["action"] == "kept"
+    assert runs.load(writer.id, h.env).status == runs.WAITING
+
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["status"] == "merged" and item["merge_commit"] == merge
+    assert resumed["status"] == "done"
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+    [cleanup] = item["cleanup"]
+    assert cleanup["action"] == "kept" and cleanup["run_status"] == runs.CLOSED
+    assert cleanup["branch_retained"] and cleanup["worktree_retained"]
+    assert ("locked" if locked else "has changes") in cleanup["reason"]
+    assert ("worktree unlock" if locked else "status --short") in cleanup["next"]
+    assert runs.load(writer.id, h.env).status == runs.CLOSED
+    assert item["branch"] == writer.branch and item["worktree"] == writer.worktree
+    assert h.run()["tasks"][1]["cleanup"] == [cleanup]
+    if not locked:
+        assert (checkout / "README.md").read_text() == "uncommitted local changes\n"
+        assert (checkout / "local.txt").read_text() == "untracked evidence\n"
+
+    for as_json in (False, True):
+        out, err = io.StringIO(), io.StringIO()
+        assert command._watch(h.id, as_json, h.env, out, err) == 0
+        if as_json:
+            assert json.loads(out.getvalue())["tasks"][1]["cleanup"] == [cleanup]
+        else:
+            assert "retained:" in out.getvalue()
+            assert json.dumps(cleanup) in out.getvalue()
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_reconcile_preserves_writer_edits_hidden_by_index_flags(
+    h: Harness, flag: str
+) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    checkout = Path(writer.worktree)
+    git(checkout, "update-index", flag, "README.md", env=h.env)
+    local = checkout / "README.md"
+    local.write_text("private local edits\n")
+    assert not git(checkout, "status", "--porcelain", env=h.env)
+    landing = _merge_by_hand(h, flow)
+
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["merge_commit"] == landing and item["status"] == "merged"
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+    [cleanup] = item["cleanup"]
+    assert cleanup["action"] == "kept" and cleanup["run_status"] == runs.CLOSED
+    assert cleanup["branch_retained"] and cleanup["worktree_retained"]
+    assert "index flags that can hide changes" in cleanup["reason"]
+    assert "ls-files -v" in cleanup["next"]
+    assert local.read_text() == "private local edits\n"
+
+
+def test_reconcile_keeps_the_writer_checkout_containing_a_nested_worktree(
+    h: Harness,
+) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    assert writer.expected_head
+    checkout = Path(writer.worktree)
+    (h.repo / ".git" / "info" / "exclude").write_text(".worktrees/\n")
+    nested = checkout / ".worktrees" / "other"
+    nested.parent.mkdir()
+    git(
+        h.repo,
+        "worktree",
+        "add",
+        "--lock",
+        "-b",
+        "other",
+        str(nested),
+        writer.expected_head,
+        env=h.env,
+    )
+    local = nested / "README.md"
+    local.write_text("edits to the nested checkout\n")
+    assert not git(checkout, "status", "--porcelain", env=h.env)
+    landing = _merge_by_hand(h, flow)
+
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["merge_commit"] == landing and item["status"] == "merged"
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+    [cleanup] = item["cleanup"]
+    assert cleanup["action"] == "kept" and cleanup["run_status"] == runs.CLOSED
+    assert cleanup["branch_retained"] and cleanup["worktree_retained"]
+    assert f"contains registered worktree {nested}" in cleanup["reason"]
+    assert local.read_text() == "edits to the nested checkout\n"
+    repo = branches.open_repository(h.repo, h.env, "cleanup")
+    assert any(tree.path == nested and tree.locked for tree in repo.worktrees())
+
+
+@pytest.mark.parametrize(
+    ("refuse_close", "inspection_fails"), [(False, False), (True, False), (True, True)]
+)
+def test_reconcile_watch_reports_the_moved_writer_checkout(
+    h: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    refuse_close: bool,
+    inspection_fails: bool,
+) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    if refuse_close:
+        flow["tasks"][1]["merge_turn"] = None
+        record.save(flow, h.env)
+    tmux.kill(writer.id, env=h.env)
+    moved = h.tmp / "moved checkout"
+    git(h.repo, "worktree", "move", writer.worktree, str(moved), env=h.env)
+    local = moved / "local.txt"
+    local.write_text("retained after the move\n")
+    landing = _merge_by_hand(h, flow)
+    original = branches.Repository.worktrees
+    failure = "could not read the worktree registrations"
+
+    def inspect(
+        repo: branches.Repository, *, locked: bool = False
+    ) -> list[branches.Worktree]:
+        if repo.top == h.repo:
+            raise branches.GitFailedError(70, failure, "next: git worktree list")
+        return original(repo, locked=locked)
+
+    if inspection_fails:
+        monkeypatch.setattr(branches.Repository, "worktrees", inspect)
+
+    item = h.run()["tasks"][1]
+    assert item["status"] == "merged" and item["merge_commit"] == landing
+    assert item["worktree"] == writer.worktree and not Path(writer.worktree).exists()
+    [cleanup] = item["cleanup"]
+    assert cleanup["action"] == "kept" and cleanup["branch_retained"]
+    assert cleanup["run_status"] == (runs.WAITING if refuse_close else runs.CLOSED)
+    assert (writer.id in h.driver.closed) is not refuse_close
+    if refuse_close:
+        assert "approved turn" in cleanup["reason"]
+    else:
+        assert shlex.split(cleanup["next"].partition(", then ")[0])[1:6] == [
+            "git",
+            "-C",
+            str(moved),
+            "switch",
+            "--detach",
+        ]
+    if inspection_fails:
+        assert cleanup["worktree_retained"] is None
+        assert failure in cleanup["diagnostics"]
+    else:
+        assert cleanup["worktree_retained"] is True
+        assert cleanup["observed_worktree"] == str(moved)
+    assert local.read_text() == "retained after the move\n"
+    for as_json in (False, True):
+        out, err = io.StringIO(), io.StringIO()
+        assert command._watch(h.id, as_json, h.env, out, err) == 0
+        if as_json:
+            report = json.loads(out.getvalue())["tasks"][1]
+            assert report["cleanup"] == [cleanup]
+            if not inspection_fails:
+                assert report["worktree"] == str(moved)
+        elif inspection_fails:
+            assert '"worktree_retained": null' in out.getvalue()
+            assert failure in out.getvalue()
+        else:
+            assert f"worktree {moved}" in out.getvalue()
+            assert writer.worktree not in out.getvalue()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_reconcile_recovers_the_hand_merge_sha_from_an_interrupted_attempt(
+    h: Harness, legacy: bool
+) -> None:
+    flow = _conflicted(h)
+    item = flow["tasks"][1]
+    writer = runs.load(item["writer_run"], h.env)
+    assert item["merge_target_tip"] == flow["tip"]
+    item.update(status="merging", reason=None)
+    if legacy:
+        item.pop("merge_target_tip")
+        (record.folder(h.id, h.env) / record.FLOW_NAME).write_text(json.dumps(flow))
+    else:
+        record.save(flow, h.env)
+    landing = _merge_by_hand(h, flow)
+    checkout = Path(flow["worktree"])
+    assert (
+        len(git(checkout, "show", "-s", "--format=%P", landing, env=h.env).split()) == 2
+    )
+    (checkout / "README.md").write_text("after the hand merge\n")
+    git(checkout, "commit", "-am", "follow-up after the merge", env=h.env)
+    later = git(checkout, "rev-parse", "HEAD", env=h.env)
+
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["status"] == "merged" and item["merge_commit"] == landing
+    assert not item["contained_before"] and resumed["tip"] == later
+    assert item["cleanup"][0]["action"] == "removed"
+    assert runs.load(writer.id, h.env).status == runs.CLOSED
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "after the hand merge\n"
+
+
+@pytest.mark.parametrize("keep_ancestry", [False, True])
+def test_reconcile_recovers_the_landing_after_an_overwritten_equivalent_change(
+    h: Harness, keep_ancestry: bool
+) -> None:
+    flow = _conflicted(h)
+    item = flow["tasks"][1]
+    tip = item["merge_tip"]
+    checkout = Path(flow["worktree"])
+
+    def commit_readme(contents: str, subject: str) -> str:
+        (checkout / "README.md").write_text(contents + "\n")
+        git(checkout, "commit", "-am", subject, env=h.env)
+        return git(checkout, "rev-parse", "HEAD", env=h.env)
+
+    equivalent = commit_readme("second", "independent equivalent change")
+    previous = commit_readme("overwritten", "change the equivalent line")
+    assert branches.is_contained(checkout, tip, equivalent, h.env)
+    assert not branches.is_contained(checkout, tip, previous, h.env)
+    item.update(status="merging", reason=None, merge_target_tip=previous)
+    record.save(flow, h.env)
+
+    if keep_ancestry:
+        later_equivalent = commit_readme("second", "equivalent change during recovery")
+        assert branches.is_contained(checkout, tip, later_equivalent, h.env)
+        commit_readme("overwritten again", "change the line before the hand merge")
+        landing = _merge_by_hand(h, flow)
+        assert (
+            git(checkout, "show", "-s", "--format=%P", landing, env=h.env).split()[1]
+            == tip
+        )
+    else:
+        landing = commit_readme("second", "take the worker edit by hand")
+    (checkout / "later.txt").write_text("follow-up\n")
+    git(checkout, "add", "later.txt", env=h.env)
+    git(checkout, "commit", "-m", "follow-up to the landing", env=h.env)
+
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["status"] == "merged" and item["merge_commit"] == landing
+    assert not item["contained_before"] and item["cleanup"][0]["action"] == "removed"
+    expected = "resolved" if keep_ancestry else "second"
+    assert Path(resumed["checks"][-1]["log"]).read_text() == expected + "\n"
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_reconcile_preserves_the_writer_when_its_result_cannot_close(
+    h: Harness, unreadable: bool
+) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    assert writer.turn_state == runs.COMMITTED
+    outcome = runs.load_outcome(writer, writer.turn)
+    assert outcome["seconds"] is not None
+    outcome["exit"] = None
+    runs.outcome_path(writer, writer.turn).write_text(
+        "{" if unreadable else json.dumps(outcome)
+    )
+    tmux.kill(writer.id, env=h.env)
+    temporary = paths.ensure_run_tmp_dir(writer.id, h.env)
+    landing = _merge_by_hand(h, flow)
+
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["merge_commit"] == landing and item["status"] == "merged"
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+    [cleanup] = item["cleanup"]
+    assert cleanup["action"] == "kept" and cleanup["run_status"] == runs.WAITING
+    assert cleanup["branch_retained"] and cleanup["worktree_retained"]
+    assert writer.id not in h.driver.closed and temporary.is_dir()
+    assert Path(writer.worktree).is_dir()
+    if unreadable:
+        assert (
+            "cannot read" in cleanup["reason"] and ".outcome.json" in cleanup["reason"]
+        )
+    else:
+        assert "still needs result collection" in cleanup["reason"]
+        assert cleanup["next"] == f"next: emb run --recover {writer.id}"
+        assert h.factory(h.env).recover(writer.id) == 0
+        assert runs.load_outcome(writer, writer.turn)["exit"] == 0
+
+
+@pytest.mark.parametrize("waiting_for_owner", [False, True])
+def test_reconcile_checks_the_writer_when_the_branch_is_missing(
+    h: Harness, waiting_for_owner: bool
+) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    assert writer.branch is not None
+    merge = _merge_by_hand(h, flow)
+    tmux.kill(writer.id, env=h.env)
+    git(h.repo, "worktree", "remove", writer.worktree, env=h.env)
+    git(h.repo, "update-ref", "-d", f"refs/heads/{writer.branch}", env=h.env)
+    temporary = paths.ensure_run_tmp_dir(writer.id, h.env)
+    if waiting_for_owner:
+        runs.update(writer, {"owner_wait": ("owner: review the run",)})
+
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["status"] == "merged" and item["merge_commit"] == merge
+    [cleanup] = item["cleanup"]
+    assert not cleanup["branch_retained"] and not cleanup["worktree_retained"]
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+    if waiting_for_owner:
+        assert cleanup["action"] == "kept" and cleanup["run_status"] == runs.WAITING
+        assert "owner decision" in cleanup["reason"] and writer.id in cleanup["next"]
+        assert runs.load(writer.id, h.env).status == runs.WAITING
+        assert temporary.exists() and writer.id not in h.driver.closed
+    else:
+        assert cleanup["action"] == "removed" and cleanup["run_status"] == runs.CLOSED
+        assert runs.load(writer.id, h.env).status == runs.CLOSED
+        assert not temporary.exists() and writer.id in h.driver.closed
+
+
+@pytest.mark.parametrize("cause", ["foreign", "busy", "moved", "symbolic", "parent"])
+def test_reconcile_retains_writer_when_close_is_refused(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    merge = _merge_by_hand(h, flow)
+    checkout = Path(writer.worktree)
+    temporary = paths.ensure_run_tmp_dir(writer.id, h.env)
+    with contextlib.ExitStack() as stack:
+        if cause == "foreign":
+            monkeypatch.setattr(h.driver, "foreign_input", lambda run: "owner typed")
+            reason = "owner typed"
+        elif cause == "busy":
+            stack.enter_context(h.factory(h.env)._turn_lock(writer.id))
+            reason = "another emb run command"
+        elif cause == "symbolic":
+            assert writer.branch and writer.expected_head
+            git(h.repo, "branch", "other-writer", writer.expected_head, env=h.env)
+            git(
+                h.repo,
+                "symbolic-ref",
+                f"refs/heads/{writer.branch}",
+                "refs/heads/other-writer",
+                env=h.env,
+            )
+            reason = "symbolic ref"
+        elif cause == "parent":
+            runs.update(writer, {"parent": runs.parent("flow", record.new_id())})
+            reason = "different parent"
+        else:
+            (checkout / "README.md").write_text("new commit\n")
+            git(checkout, "commit", "-am", "new commit", env=h.env)
+            reason = "moved from"
+        local = checkout / "evidence"
+        local.write_text("keep\n")
+        resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["status"] == "merged" and item["merge_commit"] == merge
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+    [cleanup] = item["cleanup"]
+    assert cleanup["action"] == "kept" and cleanup["run_status"] == runs.WAITING
+    assert reason in cleanup["reason"] and cleanup["next"]
+    assert cleanup["branch_retained"] and cleanup["worktree_retained"]
+    assert writer.id not in h.driver.closed
+    assert local.read_text() == "keep\n" and temporary.exists()
+    if cause == "symbolic":
+        assert (
+            git(h.repo, "rev-parse", "other-writer", env=h.env) == writer.expected_head
+        )
+
+
+@pytest.mark.parametrize("after_close", [False, True])
+def test_reconcile_keeps_artifacts_when_the_session_probe_fails(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, after_close: bool
+) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    merge = _merge_by_hand(h, flow)
+    tmux.kill(writer.id, env=h.env)
+    temporary = paths.ensure_run_tmp_dir(writer.id, h.env)
+    real_exists = tmux.exists
+
+    def probe(
+        name: str, *, env: Mapping[str, str] | None = None, strict: bool = False
+    ) -> bool:
+        if (
+            name == writer.id
+            and strict
+            and (not after_close or runs.load(name, h.env).status == runs.CLOSED)
+        ):
+            raise tmux.TmuxError("access to the socket was denied")
+        return real_exists(name, env=env, strict=strict)
+
+    monkeypatch.setattr(tmux, "exists", probe)
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["merge_commit"] == merge and resumed["status"] == "done"
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+    [cleanup] = item["cleanup"]
+    assert cleanup["action"] == "kept"
+    assert "access to the socket was denied" in cleanup["reason"]
+    assert cleanup["branch_retained"] and cleanup["worktree_retained"]
+    assert cleanup["run_status"] == (runs.CLOSED if after_close else runs.WAITING)
+    assert (writer.id in h.driver.closed) is after_close
+    assert temporary.exists() is not after_close
+
+
+@pytest.mark.parametrize("advanced", [False, True])
+def test_reconcile_keeps_writer_without_a_matching_approved_turn(
+    h: Harness, advanced: bool
+) -> None:
+    flow = _conflicted(h)
+    item = flow["tasks"][1]
+    writer = runs.load(item["writer_run"], h.env)
+    merge = _merge_by_hand(h, flow)
+    if advanced:
+        prompt = h.tmp / "no-change.md"
+        prompt.write_text("@reply no changes")
+        assert h.factory(h.env).send(writer.id, str(prompt)) == 0
+        fresh = runs.load(writer.id, h.env)
+        assert fresh.turn == writer.turn + 1 and fresh.turn_state == runs.COMMITTED
+        assert (
+            fresh.expected_head == item["merge_tip"] and fresh.commits == writer.commits
+        )
+        reason = "The approved turn was"
+    else:
+        item.pop("merge_turn")
+        item.pop("head_turn")
+        path = record.folder(h.id, h.env) / record.FLOW_NAME
+        path.write_text(json.dumps(flow))
+        reason = "approved turn"
+    tmux.kill(writer.id, env=h.env)
+    temporary = paths.ensure_run_tmp_dir(writer.id, h.env)
+
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["status"] == "merged" and item["merge_commit"] == merge
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+    [cleanup] = item["cleanup"]
+    assert cleanup["action"] == "kept" and cleanup["run_status"] == runs.WAITING
+    assert reason in cleanup["reason"]
+    assert temporary.exists() and Path(writer.worktree).is_dir()
+    assert writer.id not in h.driver.closed
+
+
+@pytest.mark.parametrize("after_removal", [False, True])
+def test_reconcile_retries_from_disk_after_writer_close(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, after_removal: bool
+) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    merge = _merge_by_hand(h, flow)
+    original = branches.Cleanup.remove_settled_writer
+
+    def interrupt(
+        job: branches.Cleanup,
+        run: runs.Run,
+        approved: str,
+        *,
+        precondition: Callable[[runs.Run], None],
+    ) -> branches.Result:
+        assert runs.load(run.id, h.env).status == runs.CLOSED
+        if after_removal:
+            assert (
+                original(job, run, approved, precondition=precondition).action
+                == "removed"
+            )
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(branches.Cleanup, "remove_settled_writer", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            h.run()
+    suspended = h.flow()
+    saved = suspended["tasks"][1]
+    assert saved["status"] == "merged" and saved["merge_commit"] == merge
+    assert saved["cleanup_pending"] and suspended["check_pending"]
+    assert len(suspended["checks"]) == len(flow["checks"])
+    assert Path(writer.worktree).exists() is not after_removal
+    repo = branches.open_repository(h.repo, h.env, "cleanup")
+    assert (
+        writer.branch and (repo.inspect_branch(writer.branch) is None) is after_removal
+    )
+
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["status"] == "merged" and item["merge_commit"] == merge
+    assert not item["cleanup_pending"] and item["cleanup"][0]["action"] == "removed"
+    assert h.driver.closed.count(writer.id) == 1 and not Path(writer.worktree).exists()
+    assert repo.inspect_branch(writer.branch) is None
+    assert len(resumed["checks"]) == len(flow["checks"]) + 1
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+    reread = h.run()
+    assert reread["tasks"][1]["cleanup"] == item["cleanup"]
+    assert reread["checks"] == resumed["checks"]
+
+
+@pytest.mark.parametrize("exit_code", [0, 70])
+def test_reconcile_reports_a_branch_that_remains_after_delete(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, exit_code: int
+) -> None:
+    flow = _conflicted(h)
+    writer = runs.load(flow["tasks"][1]["writer_run"], h.env)
+    merge = _merge_by_hand(h, flow)
+    real_git = branches._git
+
+    def git_without_delete(
+        cwd: str | Path,
+        *args: str,
+        env: Mapping[str, str],
+        timeout: float | None = branches.GIT_TIMEOUT,
+        stdin: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:4] == (
+            "update-ref",
+            "--no-deref",
+            "-d",
+            f"refs/heads/{writer.branch}",
+        ):
+            return subprocess.CompletedProcess(args, exit_code, "", "")
+        return real_git(cwd, *args, env=env, timeout=timeout, stdin=stdin)
+
+    monkeypatch.setattr(branches, "_git", git_without_delete)
+    resumed = h.run()
+    item = resumed["tasks"][1]
+    assert item["merge_commit"] == merge and resumed["status"] == "done"
+    assert Path(resumed["checks"][-1]["log"]).read_text() == "resolved\n"
+    [cleanup] = item["cleanup"]
+    assert cleanup["action"] == "kept" and cleanup["run_status"] == runs.CLOSED
+    assert cleanup["branch_retained"] and not cleanup["worktree_retained"]
+    assert ("exit 70" if exit_code else "still exists") in cleanup["reason"]
+    assert cleanup["next"]
 
 
 def test_accept_on_a_conflict_needs_the_tip_in_the_flow_branch(h: Harness) -> None:
@@ -3446,6 +4066,8 @@ def test_squashed_hand_merge_records_a_commit_on_the_flow_branch(
     squash = git("rev-parse", "HEAD").stdout.strip()
     item = h.run()["tasks"][1]
     assert item["status"] == "merged" and item["merge_commit"] == squash
+    assert runs.load(item["writer_run"], h.env).status == runs.CLOSED
+    assert item["cleanup"][0]["action"] == "removed"
     assert (
         git(
             "merge-base", "--is-ancestor", squash, flow["branch"], check=False

@@ -5,6 +5,7 @@ import fcntl
 import io
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -792,6 +793,9 @@ class _Runner:
         self.change(
             task,
             head=head,
+            head_turn=run.turn
+            if run.turn_state == runs.COMMITTED and run.expected_head == head
+            else None,
             changed_files=changed,
             outside_files=outside,
             turn_pending=False,
@@ -1374,10 +1378,10 @@ class _Runner:
             self.flow["worktree"], tip, self.flow["branch"], self.env
         )
 
-    def holds(self, tip: str) -> bool:
-        """Return whether the flow branch already holds an approved worker tip."""
+    def holds(self, tip: str, *, target: str | None = None) -> bool:
+        """Return whether the current or specified flow tip holds the worker tip."""
         return branches.is_contained(
-            self.flow["worktree"], tip, self.flow["branch"], self.env
+            self.flow["worktree"], tip, target or self.flow["branch"], self.env
         )
 
     def reconcile(self) -> None:
@@ -1389,29 +1393,265 @@ class _Runner:
         commit that records the tip, else the first flow commit that holds it.
         """
         for task in self.flow["tasks"]:
+            if task["cleanup_pending"]:
+                self.finish_reconciled_writer(task)
+                continue
             tip = task.get("merge_tip")
             if task["status"] != "conflict" or not tip or not self.holds(tip):
                 continue
             commit = self.merge_commit(tip) or self.holding_commit(tip)
-            self.merged(task, {"merge_commit": commit, "cleanup": []})
+            self.reconciled(task, commit)
 
-    def holding_commit(self, tip: str) -> str:
-        """Return the oldest flow branch commit that holds `tip`.
+    def is_ancestor(self, tip: str, target: str) -> bool:
+        """Test commit ancestry, preserving Git failures."""
+        result = self.git("merge-base", "--is-ancestor", tip, target, check=False)
+        if result.returncode not in (0, 1):
+            reason = result.stderr.strip() or f"exit {result.returncode}"
+            raise RunnerError(f"git merge-base: {reason}")
+        return result.returncode == 0
 
-        Every commit tested is on the flow branch, so the result is reachable
-        whether the hand merge kept `tip` as an ancestor or squashed it.
-        """
-        branch = self.flow["branch"]
-        base = self.git("merge-base", tip, branch).stdout.strip()
+    def holding_commit(self, tip: str, *, after: str | None = None) -> str:
+        """Find the landing on the flow branch's first-parent history."""
+        target = self.tip(self.flow["branch"])
+        excluded = [f"{tip}^@"]
+        if after is not None:
+            excluded.append(after)
         commits = self.git(
-            "rev-list", "--reverse", f"{base}..{branch}" if base else branch
+            "rev-list", "--first-parent", "--reverse", target, "--not", *excluded, "--"
         ).stdout.split()
-        for commit in commits:
-            if branches.is_contained(self.flow["worktree"], tip, commit, self.env):
-                return commit
-        return self.tip(branch)
+        if self.is_ancestor(tip, target):
+            return next(
+                (commit for commit in commits if self.is_ancestor(tip, commit)), target
+            )
+        if (
+            after is not None
+            and (recorded := self.merge_commit(tip)) is not None
+            and recorded in commits
+        ):
+            return recorded
+        return next(
+            (commit for commit in commits if self.holds(tip, target=commit)), target
+        )
 
-    def merged(self, task: dict[str, Any], result: Mapping[str, Any]) -> None:
+    def recovered_merge_commit(self, task: Mapping[str, Any]) -> str | None:
+        """Recover the landing SHA when the interrupted merge added containment."""
+        tip = task["merge_tip"]
+        previous = task["merge_target_tip"]
+        if previous is not None:
+            if self.holds(tip, target=previous):
+                return None
+            return self.holding_commit(tip, after=previous)
+        # Ancestry and squash trailers can identify a landing in older records.
+        if self.is_ancestor(tip, self.flow["branch"]):
+            return self.holding_commit(tip)
+        return self.merge_commit(tip)
+
+    def reconciled(
+        self,
+        task: dict[str, Any],
+        commit: str | None,
+        *,
+        contained_before: bool = False,
+    ) -> None:
+        """Save the landing and pending check before trying to close the writer."""
+        self.merged(
+            task,
+            {"merge_commit": commit, "contained_before": contained_before},
+            cleanup_pending=True,
+        )
+        self.finish_reconciled_writer(task)
+
+    def verify_reconciled_writer(self, task: Mapping[str, Any], run: runs.Run) -> None:
+        """Require the same parent task and approved turn under the run locks."""
+        flow = record.load(self.id, self.env)
+        fresh = record.task_entry(flow, task["id"])
+        if (
+            self.shutdown.is_set()
+            or record.cancel_request(self.id, self.env) is not None
+            or flow["status"] != "running"
+            or flow["runner"] != self.flow["runner"]
+            or (flow["branch"], flow["worktree"])
+            != (self.flow["branch"], self.flow["worktree"])
+            or fresh["status"] != "merged"
+            or not fresh["cleanup_pending"]
+            or fresh["writer_run"] != run.id
+            or any(
+                fresh[key] != task[key]
+                for key in ("branch", "worktree", "merge_tip", "merge_turn")
+            )
+            or sum(item["writer_run"] == run.id for item in flow["tasks"]) != 1
+        ):
+            raise RunnerError(f"cannot verify {run.id} is still this task's writer")
+        parent = run.parent or {}
+        if (parent.get("command"), parent.get("id")) != ("flow", self.id):
+            raise RunnerError(f"{run.id} belongs to a different parent")
+        approved_turn = fresh["merge_turn"]
+        if approved_turn is None:
+            raise RunnerError(f"the approved turn of {run.id} was not recorded")
+        if run.turn != approved_turn:
+            raise RunnerError(
+                f"{run.id} is on turn {run.turn}. The approved turn was {approved_turn}"
+            )
+        approved = fresh["merge_tip"]
+        if approved != run.expected_head or approved != runs.work_tip(run):
+            raise RunnerError(f"the recorded tip of {run.id} differs from {approved}")
+
+    def finish_reconciled_writer(self, task: dict[str, Any]) -> None:
+        """Persist the close and artifact results while keeping the saved landing."""
+        cleanup = self.cleanup_reconciled_writer(task)
+        with self.mutex:
+            task.update(cleanup_pending=False, cleanup=[cleanup])
+            if cleanup["action"] == branches.REMOVED:
+                task.update(branch=None, worktree=None)
+            self._save()
+            self._event("cleanup", task=task["id"], cleanup=task["cleanup"])
+
+    def cleanup_reconciled_writer(self, task: Mapping[str, Any]) -> dict[str, Any]:
+        """Close the approved writer, then try to remove its exact Git artifacts."""
+        run_id, branch, worktree = task["writer_run"], task["branch"], task["worktree"]
+        approved = task["merge_tip"]
+        next_line = (
+            f"next: emb run --status {run_id}"
+            if run_id
+            else f"next: emb flow --status {self.id}"
+        )
+        repo = None
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            repo = branches.open_repository(
+                self.flow["worktree"], self.env, "cleanup", from_main=True
+            )
+            if not (run_id and branch and worktree and approved):
+                raise RunnerError("the task has no verified writer, checkout or tip")
+            target = self.flow["branch"]
+            cleanup = branches.Cleanup(
+                repo,
+                target,
+                again=f"emb cleanup --merged-into {target} --branch {branch} "
+                f"--dir {shlex.quote(str(repo.top))}",
+            )
+
+            def verify(run: runs.Run) -> None:
+                self.verify_reconciled_writer(task, run)
+                cleanup.verify_writer(run, branch, worktree, approved)
+
+            code = self.core(out, err).close_settled(run_id, precondition=verify)
+            if code:
+                if out.getvalue().strip():
+                    err.write(out.getvalue())
+                raise RunnerError(f"closing {run_id} exited {code}")
+            closed = runs.load(run_id, self.env)
+            if closed.status != runs.CLOSED:
+                raise RunnerError(f"closing {run_id} left it {closed.status}")
+            if err.getvalue().strip():
+                raise RunnerError(f"closing {run_id} reported a cleanup error")
+            result = cleanup.remove_settled_writer(
+                closed, approved, precondition=verify
+            )
+        except Exception as error:  # noqa: BLE001 - cleanup cannot undo the landing
+            if isinstance(error, branches.BranchError):
+                next_line = error.line
+            elif isinstance(error, RunError) and error.variant == "foreign":
+                next_line = f"next: ask the owner about the messages in {run_id}"
+            elif isinstance(error, RunError) and error.variant in (
+                "collected",
+                "complete",
+            ):
+                next_line = f"next: emb run --recover {run_id}"
+            result = branches.Result(
+                branch,
+                run_id,
+                branches.KEPT,
+                str(error) or type(error).__name__,
+                next_line,
+            )
+        return self.reconciled_cleanup_report(
+            task, result, repo, err.getvalue(), next_line
+        )
+
+    def reconciled_cleanup_report(
+        self,
+        task: Mapping[str, Any],
+        result: branches.Result,
+        repo: branches.Repository | None,
+        diagnostics: str,
+        next_line: str,
+    ) -> dict[str, Any]:
+        """Report the run record and files that actually remain after cleanup."""
+        report = result.to_json()
+        report.update(
+            run_status=None,
+            worktree_retained=None,
+            branch_retained=None,
+        )
+        errors = [diagnostics.strip()] if diagnostics.strip() else []
+        if result.run is not None:
+            try:
+                report["run_status"] = runs.load(result.run, self.env).status
+            except runs.RecordMissingError:
+                report["run_status"] = "missing"
+            except runs.RecordError as error:
+                errors.append(str(error))
+        worktree = result.observed_worktree or task["worktree"]
+        if result.action == branches.KEPT and result.branch is not None:
+            if repo is None:
+                worktree = None
+            else:
+                try:
+                    registered = [
+                        tree.path
+                        for tree in repo.worktrees()
+                        if tree.branch == result.branch
+                    ]
+                except (branches.BranchError, OSError, ValueError) as error:
+                    errors.append(str(error))
+                    worktree = None
+                else:
+                    if len(registered) > 1:
+                        locations = ", ".join(map(str, registered))
+                        errors.append(
+                            f"{result.branch} has multiple checkouts: {locations}"
+                        )
+                        worktree = None
+                    elif registered:
+                        worktree = registered[0]
+                        report["observed_worktree"] = str(worktree)
+        if worktree is not None:
+            try:
+                Path(worktree).lstat()
+                report["worktree_retained"] = True
+            except FileNotFoundError:
+                report["worktree_retained"] = False
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
+        if repo is not None and result.branch is not None:
+            try:
+                report["branch_retained"] = (
+                    repo.inspect_branch(result.branch) is not None
+                )
+            except (branches.BranchError, OSError, ValueError) as error:
+                errors.append(str(error))
+        if report["action"] == branches.REMOVED and (
+            report["run_status"] != runs.CLOSED
+            or report["worktree_retained"] is not False
+            or report["branch_retained"] is not False
+        ):
+            report.update(
+                action=branches.KEPT,
+                reason="cannot confirm a closed run and removal of both Git artifacts",
+                next=next_line,
+            )
+        if errors:
+            report["diagnostics"] = "\n".join(errors)
+        return report
+
+    def merged(
+        self,
+        task: dict[str, Any],
+        result: Mapping[str, Any],
+        *,
+        cleanup_pending: bool = False,
+    ) -> None:
         """Record containment and a pending check even after cleanup fails."""
         tip = self.tip(self.flow["branch"])
         with self.mutex:
@@ -1422,6 +1662,7 @@ class _Runner:
                 merge_commit=result.get("merge_commit"),
                 contained_before=result.get("contained_before", False),
                 cleanup=result.get("cleanup", []),
+                cleanup_pending=cleanup_pending,
             )
             if task["cleanup"] and all(
                 r["action"] == "removed" for r in task["cleanup"]
@@ -1451,7 +1692,13 @@ class _Runner:
                 reason=f"the branch moved from {approved} to {tip}",
             )
             return True
-        self.change(task, status="merging", merge_tip=approved)
+        self.change(
+            task,
+            status="merging",
+            merge_tip=approved,
+            merge_target_tip=self.tip(self.flow["branch"]),
+            merge_turn=task["head_turn"],
+        )
         out, err = io.StringIO(), io.StringIO()
         code = branches.merge(
             task["branch"],
@@ -1528,45 +1775,16 @@ class _Runner:
                     # The repeat started before the runner stopped.
                     self.change(task, fallback_pending=None, fallback_failed={})
                 if task["status"] == "merging":
-                    if branches.is_contained(
-                        self.flow["worktree"],
-                        task["merge_tip"],
-                        self.flow["branch"],
-                        self.env,
-                    ):
-                        commit = self.merge_commit(task["merge_tip"])
-                        out, err = io.StringIO(), io.StringIO()
-                        if (
-                            self.git(
-                                "rev-parse",
-                                "--verify",
-                                f"refs/heads/{task['branch']}",
-                                check=False,
-                            ).returncode
-                            == 0
-                        ):
-                            code = branches.cleanup(
-                                self.flow["branch"],
-                                branch=task["branch"],
-                                directory=self.flow["worktree"],
-                                as_json=True,
-                                env=self.env,
-                                core=lambda stream: self.core(stream, stream),
-                                out=out,
-                                err=err,
-                            )
-                            if code:
-                                self.change(task, cleanup_error=err.getvalue().strip())
-                        self.merged(
-                            task,
-                            {
-                                "merge_commit": commit,
-                                "contained_before": commit is None,
-                                "cleanup": json.loads(out.getvalue() or "[]"),
-                            },
-                        )
+                    if self.holds(task["merge_tip"]):
+                        commit = self.recovered_merge_commit(task)
+                        self.reconciled(task, commit, contained_before=commit is None)
                     else:
-                        self.change(task, status="accepted", head=task["merge_tip"])
+                        self.change(
+                            task,
+                            status="accepted",
+                            head=task["merge_tip"],
+                            head_turn=task["merge_turn"],
+                        )
                         self.clean_writer_tmp(task)
                 elif task["status"] in ("writing", "fixing"):
                     if not task["writer_run"]:
@@ -1582,6 +1800,8 @@ class _Runner:
                 self.answer_effect(task)
                 self.close_stopped_review(task)
             except Exception as error:
+                if task["status"] == "merged":
+                    raise
                 self.change(task, status="stopped", reason=f"recovery failed: {error}")
         if not self.preparation_recovered:
             answered = self.answers()
@@ -1988,7 +2208,11 @@ class _Runner:
                     raise RunnerError(
                         f"the branch moved from {answer['commit']} to {tip}"
                     )
-                fields.update(status="accepted", head=tip)
+                fields.update(
+                    status="accepted",
+                    head=tip,
+                    head_turn=task["head_turn"] if tip == task["head"] else None,
+                )
             elif kind in ("send", "review", "worker"):
                 # A lead answer starts a new attempt with a fresh history.
                 fields.update(fallback_pending=None, fallback_failed={})
@@ -2038,6 +2262,7 @@ class _Runner:
                         branch=None,
                         worktree=None,
                         head=None,
+                        head_turn=None,
                         task_base=None,
                         reviewer_run=None,
                         fix_base=None,

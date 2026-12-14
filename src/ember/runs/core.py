@@ -203,11 +203,20 @@ def abandon_start(run: Run, *, dry_run: bool = False) -> Run:
     return failed
 
 
-def worktree_removal_reason(run: Run) -> str | None:
+def _session_details(run_id: str, env: Mapping[str, str]) -> tuple[str, int | None]:
+    """Read a session and its live pane PID, propagating probe failures."""
+    if not tmux.exists(run_id, env=env, strict=True):
+        return MISSING, None
+    pid = tmux.pane_pid(run_id, env=env)
+    return (DEAD, None) if pid is None else (LIVE, pid)
+
+
+def worktree_removal_reason(run: Run, *, strict_session: bool = False) -> str | None:
     """Return why a run's worktree must stay, or None when removal is allowed.
 
     Removal callers hold the run command and record locks and reload the
     record before checking. Read-only collected turns have no commit step.
+    With `strict_session`, require confirmation that the pane is absent or dead.
     """
     if run.status not in (record.CLOSED, record.FAILED):
         return "not ended"
@@ -218,7 +227,13 @@ def worktree_removal_reason(run: Run) -> str | None:
     if run.turn_state == record.COLLECTED and not run.read_only:
         return f"turn {run.turn} of {run.id} is collected but not committed"
     try:
-        if tmux.exists(run.id, env=run.env) and not tmux.pane_dead(run.id, env=run.env):
+        live = (
+            _session_details(run.id, run.env)[0] == LIVE
+            if strict_session
+            else tmux.exists(run.id, env=run.env)
+            and not tmux.pane_dead(run.id, env=run.env)
+        )
+        if live:
             return f"session of {run.id} is still running"
     except (tmux.TmuxError, paths.RuntimeDirError, OSError) as error:
         return f"cannot verify session of {run.id} has ended: {error}"
@@ -3013,9 +3028,9 @@ class Core:
         try:
             return record.load_outcome(run, run.turn)
         except record.RecordError as error:
-            if record.outcome_path(run, run.turn).exists():
-                raise RunError(exits.ENGINE_FAILED, str(error), run=run.id) from error
-            return {}
+            if isinstance(error.__cause__, FileNotFoundError):
+                return {}
+            raise RunError(exits.ENGINE_FAILED, str(error), run=run.id) from error
 
     def _subject(self, run: Run) -> str:
         """Return the commit subject of the current turn."""
@@ -3597,43 +3612,153 @@ class Core:
                     run=run_id,
                 )
             if self._session_state(run_id) == LIVE:
-                if run.turn_state == record.SENT:
-                    raise RunError(
-                        exits.REFUSED,
-                        f"turn {run.turn} of {run_id} is running",
-                        "close",
-                        run=run_id,
-                    )
-                driver = self._optional_driver(run.engine)
-                with self._engine_calls(run):
-                    idle = driver.idle_state(run)
-                if idle.state != engines.IDLE:
-                    raise RunError(
-                        exits.REFUSED,
-                        f"{run_id} is {idle.state}: {idle.reason}",
-                        "close",
-                        run=run_id,
-                    )
-                self._check_foreign(run, driver, "close")
+                self._check_close_session(run)
             self._end_session(run, command_locked=True)
         return exits.OK
 
+    def close_settled(
+        self,
+        run_id: str,
+        *,
+        precondition: Callable[[Run], None] | None = None,
+        terminal_changes: Callable[[Run], Mapping[str, object]] | None = None,
+    ) -> int:
+        """Close a settled run without force under its command and record locks.
+
+        The callbacks receive the fresh record before any close effects. The
+        precondition can refuse on changed ownership or work. Terminal changes
+        are saved with the close. Retrying a closed run can finish tmp cleanup.
+        """
+        run = self._load(run_id)
+        with self._turn_lock(run_id, "close"):
+            with record.record_lock(run):
+                run = self._load(run_id)
+                settled = record.COLLECTED if run.read_only else record.COMMITTED
+                if (
+                    run.status not in (record.WAITING, record.FAILED, record.CLOSED)
+                    or run.turn == 0
+                    or run.turn_state != settled
+                    or run.last_variant == "uncertain"
+                    or (
+                        run.preparation is not None and run.preparation["state"] != "ok"
+                    )
+                ):
+                    raise RunError(
+                        exits.REFUSED,
+                        f"turn {run.turn} of {run_id} is not settled "
+                        f"({run.status}, {run.turn_state or 'unstarted'})",
+                        "collected"
+                        if run.turn_state == record.COLLECTED and not run.read_only
+                        else None,
+                        run=run_id,
+                    )
+                if run.owner_wait:
+                    raise RunError(
+                        exits.REFUSED,
+                        f"{run_id} is waiting for an owner decision",
+                        run=run_id,
+                    )
+                if self._needs_collection(run):
+                    raise RunError(
+                        exits.REFUSED,
+                        f"turn {run.turn} of {run_id} still needs result collection",
+                        "complete" if run.status != record.CLOSED else None,
+                        run=run_id,
+                    )
+                try:
+                    session = _session_details(run_id, self.env)
+                except (tmux.TmuxError, paths.RuntimeDirError, OSError) as error:
+                    raise RunError(
+                        exits.SESSION_GONE,
+                        f"cannot verify the session of {run_id}: {error}",
+                        run=run_id,
+                    ) from error
+                if session[0] == LIVE:
+                    if run.status == record.CLOSED:
+                        raise RunError(
+                            exits.REFUSED,
+                            f"the session of closed run {run_id} is still running",
+                            run=run_id,
+                        )
+                    self._check_close_session(run)
+                if precondition is not None:
+                    precondition(run)
+                if run.status != record.CLOSED:
+                    changes: dict[str, Any] = dict(
+                        terminal_changes(run) if terminal_changes is not None else {}
+                    )
+                    self._stop_session(run, session=session)
+                    now = time.time()
+                    changes.update(
+                        status=record.CLOSED,
+                        ended_at=run.ended_at if run.ended_at is not None else now,
+                        updated_at=now,
+                    )
+                    run = replace(run, **changes)
+                    record.save(run)
+            self._finish_close(run, command_locked=True, strict_session=True)
+        return exits.OK
+
+    def _check_close_session(self, run: Run) -> None:
+        """Require an idle live session without foreign messages."""
+        if run.turn_state == record.SENT:
+            raise RunError(
+                exits.REFUSED,
+                f"turn {run.turn} of {run.id} is running",
+                "close",
+                run=run.id,
+            )
+        driver = self._optional_driver(run.engine)
+        with self._engine_calls(run):
+            idle = driver.idle_state(run)
+        if idle.state != engines.IDLE:
+            raise RunError(
+                exits.REFUSED,
+                f"{run.id} is {idle.state}: {idle.reason}",
+                "close",
+                run=run.id,
+            )
+        self._check_foreign(run, driver, "close")
+
     def _end_session(self, run: Run, *, command_locked: bool = False) -> None:
         """End the driver, pane, scope and recorded descendants, then close."""
+        self._stop_session(run)
+        record.update(
+            run,
+            {"status": record.CLOSED, "ended_at": run.ended_at or time.time()},
+            allow_closed=True,
+        )
+        self._finish_close(run, command_locked=command_locked)
+
+    def _stop_session(
+        self, run: Run, *, session: tuple[str, int | None] | None = None
+    ) -> None:
+        """End the driver, pane, scope and recorded descendants."""
         self._end_preparation(run)
         # Record the tree before ending the pane. The scope also holds
         # descendants whose parent links to the pane have already broken.
-        found: list[processes.Process] = []
-        with contextlib.suppress(tmux.TmuxError):
-            pid = tmux.pane_pid(run.id, env=self.env)
-            if pid is not None:
-                found = processes.tree(pid)
+        pid = None
+        if session is None:
+            with contextlib.suppress(tmux.TmuxError):
+                pid = tmux.pane_pid(run.id, env=self.env)
+        else:
+            _, pid = session
+        found = [] if pid is None else processes.tree(pid)
         try:
             self._optional_driver(run.engine).close(run)
         except (engines.DriverError, tmux.TmuxError) as error:
+            if session is not None:
+                raise RunError(
+                    exits.ENGINE_FAILED, f"cannot close {run.id}: {error}", run=run.id
+                ) from error
             self._warn(f"emb run: {run.id}: {error}")
-        if self._session_state(run.id) != MISSING:
-            with self._engine_calls(run):
+        with self._engine_calls(run):
+            present = (
+                self._session_state(run.id) != MISSING
+                if session is None
+                else session[0] != MISSING
+            )
+            if present:
                 tmux.kill(run.id, env=self.env)
         left = processes.end(found)
         if run.scoped:
@@ -3653,12 +3778,14 @@ class Core:
                 f"emb run: {run.id}: processes still running after SIGKILL: "
                 + ", ".join(str(pid) for pid in left)
             )
-        record.update(
-            run,
-            {"status": record.CLOSED, "ended_at": run.ended_at or time.time()},
-            allow_closed=True,
+
+    def _finish_close(
+        self, run: Run, *, command_locked: bool, strict_session: bool = False
+    ) -> None:
+        """Remove eligible detached or temporary files after the terminal save."""
+        self._remove_detached(
+            run, command_locked=command_locked, strict_session=strict_session
         )
-        self._remove_detached(run, command_locked=command_locked)
         self._remove_run_tmp(run)
         self._say(f"closed {run.id}")
 
@@ -3669,7 +3796,9 @@ class Core:
         except OSError as error:
             self._warn(f"WARNING: run {run.id}: {error}")
 
-    def _remove_detached(self, run: Run, *, command_locked: bool = False) -> None:
+    def _remove_detached(
+        self, run: Run, *, command_locked: bool = False, strict_session: bool = False
+    ) -> None:
         unstarted = (
             run.preparation is not None
             and run.turn == 0
@@ -3689,7 +3818,7 @@ class Core:
         try:
             with command_lock, record.record_lock(run):
                 run = record.load(run.id, self.env)
-                reason = worktree_removal_reason(run)
+                reason = worktree_removal_reason(run, strict_session=strict_session)
                 if reason:
                     raise OSError(reason)
                 with self._worktree_lock(Path(run.common or run.repo)):
