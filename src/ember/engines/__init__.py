@@ -243,6 +243,10 @@ class Driver(ABC):
             `idle`, `busy` or `unknown`, with a reason.
         """
 
+    def close_activity(self, run: Run, *, pane_live: bool) -> IdleState | None:
+        """Probe activity before close. None means the pane and engine have ended."""
+        return self.idle_state(run) if pane_live else None
+
     def foreign_input(self, run: Run) -> str | None:
         """Return whether the session holds messages Ember did not send.
 

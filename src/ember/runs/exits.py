@@ -122,6 +122,7 @@ LINES: dict[int, str | Mapping[str, str]] = {
         "or emb run --close {run} --force",
         "collected": RECOVER + " (commits the collected turn), "
         "then emb run --close {run}",
+        "complete": RECOVER + " (finishes the saved turn)",
         "foreign": "next: ask the owner about the messages in the session of {run}; "
         "with their go-ahead, repeat the command with --force",
     },

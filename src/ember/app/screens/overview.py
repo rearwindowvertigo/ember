@@ -51,7 +51,7 @@ from ember.app.flows import (
     review_number,
     review_run_id,
 )
-from ember.app.runs import DONE, FINISHED_LIMIT, LIVE
+from ember.app.runs import DONE, FINISHED_LIMIT, LIVE, finished_key
 from ember.app.screens.common import (
     FittingRow,
     ToneLine,
@@ -77,6 +77,7 @@ from ember.app.widgets import (
 )
 from ember.flows import record as flow_record
 from ember.panels import record as panel_record
+from ember.runs import core as run_core
 from ember.runs import record
 from ember.runs.record import Run
 
@@ -95,6 +96,8 @@ ELAPSED_MS = 1_000
 ORPHANED = "orphaned"
 """The badge key of a run whose starting command ended without collecting it."""
 
+ACKNOWLEDGED = "Closed · acknowledged"
+
 BADGES = {
     record.STARTING: ("Starting", "neutral"),
     record.RUNNING: ("Running", "info"),
@@ -102,6 +105,7 @@ BADGES = {
     record.CLOSED: ("Done", "success"),
     record.FAILED: ("Failed", "danger"),
     ORPHANED: ("Orphaned", "warning"),
+    ACKNOWLEDGED: (ACKNOWLEDGED, "neutral"),
 }
 """The badge word and tone of each run status, and of an orphaned run."""
 
@@ -116,6 +120,8 @@ wait's kind."""
 
 def run_badge(run: Run) -> tuple[str, str]:
     """Return a run's badge, including parent, provider and orphaned states."""
+    if run.acknowledged_at is not None:
+        return BADGES[ACKNOWLEDGED]
     state = record.parent_state(run).state
     if state in (record.PARENT_LEAD, record.PARENT_RESUME):
         return BADGES[record.WAITING]
@@ -231,6 +237,27 @@ def run_ended(run: Run) -> float | None:
     return run.updated_at if run.ended_at is None else run.ended_at
 
 
+def _last_turn(run: Run) -> dict[str, Any]:
+    """Read the worker outcome if it was recorded."""
+    try:
+        return record.load_outcome(run, run.turn)
+    except record.RecordError:
+        return {}
+
+
+def _last_turn_duration(outcome: Mapping[str, Any]) -> str:
+    """Show the last stored turn duration, including a recorded zero."""
+    seconds = outcome.get("seconds")
+    return (
+        "Unknown" if outcome.get("exit") is None or seconds is None else took(seconds)
+    )
+
+
+def _parent_reference(command: str, parent_id: str | None) -> str:
+    name = "Gap check" if command == "gapcheck" else command.capitalize()
+    return name if parent_id is None else f"{name} · {parent_id}"
+
+
 def parent_label(parent: FlowItem | PanelItem) -> str:
     """Describe a parent in a worker's details and denial reports."""
     if isinstance(parent, PanelItem):
@@ -291,8 +318,7 @@ def item_ended(item: Item) -> bool:
 def item_end_key(item: Item) -> tuple[float, float, str]:
     """Return end time, update time and id for newest-first ordering."""
     if isinstance(item, Run):
-        end = item.updated_at if item.ended_at is None else item.ended_at
-        return end, item.updated_at, item.id
+        return finished_key(item)
     data = item.record
     end = data["updated_at"] if data["ended_at"] is None else data["ended_at"]
     return end, data["updated_at"], data["id"]
@@ -305,13 +331,18 @@ def sections(
 
     A live worker whose parent has ended is a top-level row, so it shows in
     Live even when its parent is not among the shown Finished items.
+    Acknowledged runs have their own Finished rows.
     """
     owners = run_parents(parents)
     children: dict[str, list[Run]] = {item_id(parent): [] for parent in parents}
     top: list[Item] = list(parents)
     for run in sorted(runs, key=item_started):
         owner = owners.get(run.id)
-        if owner is None or (item_ended(owner) and not item_ended(run)):
+        if (
+            owner is None
+            or run.acknowledged_at is not None
+            or (item_ended(owner) and not item_ended(run))
+        ):
             top.append(run)
         else:
             children[item_id(owner)].append(run)
@@ -362,14 +393,21 @@ def prune_text(result: prune.Result, *, dry_run: bool = False) -> str:
     return "\n".join(lines)
 
 
-class _PruneDialog(QDialog):
+class _OverviewDialog(QDialog):
     """A selectable report with a screen-height-capped scroll area."""
 
     def __init__(
-        self, title: str, text: str, parent: QWidget, *, confirm: bool = False
+        self,
+        title: str,
+        text: str,
+        parent: QWidget,
+        *,
+        action: str | None = None,
+        orphan: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
+        self.setAccessibleName(title)
         self.setModal(True)
         layout = QVBoxLayout(self)
         self.area = QScrollArea()
@@ -378,20 +416,21 @@ class _PruneDialog(QDialog):
         self.report.setTextFormat(Qt.TextFormat.PlainText)
         self.report.setWordWrap(True)
         self.report.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.report.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
+        selection = Qt.TextInteractionFlag.TextSelectableByMouse
+        if orphan:
+            selection |= Qt.TextInteractionFlag.TextSelectableByKeyboard
+        self.report.setTextInteractionFlags(selection)
         self.report.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
         self.area.setWidget(self.report)
         layout.addWidget(self.area)
         self.buttons = QDialogButtonBox()
-        if confirm:
-            remove = self.buttons.addButton(
-                "Remove", QDialogButtonBox.ButtonRole.AcceptRole
+        if action is not None:
+            confirm = self.buttons.addButton(
+                action, QDialogButtonBox.ButtonRole.AcceptRole
             )
-            remove.setAutoDefault(False)
+            confirm.setAutoDefault(False)
             cancel = self.buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
             cancel.setDefault(True)
             cancel.setFocus()
@@ -405,6 +444,8 @@ class _PruneDialog(QDialog):
             max(680, self.fontMetrics().horizontalAdvance(title) + 100),
             available.width() - 80,
         )
+        if orphan:
+            width = min(width, max(360, parent.window().width()))
         margins = layout.contentsMargins()
         overhead = (
             margins.top()
@@ -419,6 +460,76 @@ class _PruneDialog(QDialog):
         )
         self.setMaximumSize(available.width() - 80, available.height() - 80)
         self.resize(width, height)
+
+
+def _orphan_preview_text(preview: run_core.OrphanClosePreview) -> str:
+    run, parent = preview.run, preview.parent
+    reference = _parent_reference(parent.command or "parent", parent.id)
+    if parent.status is not None:
+        reference += f" · {parent.status.capitalize()}"
+    state = None if preview.session is None else preview.session[0]
+    session = {
+        run_core.LIVE: "Live · idle" if preview.refusal is None else "Live",
+        run_core.DEAD: "Pane has exited",
+        run_core.MISSING: "Missing",
+    }.get(state or "", "Unknown")
+    commit = run.commits[-1] if run.commits else "None recorded"
+    turn = f"{run.turn} · {run.turn_state or 'unstarted'}"
+    lines = [
+        f"{run.id}\n{reference}\n{preview.reason}",
+        f"Last turn\n{turn}\nLast commit\n{commit}\nSession\n{session}",
+    ]
+    if preview.refusal is not None:
+        lines.append(sentence(str(preview.refusal)))
+        if run.owner_wait:
+            lines.append("\n".join(run.owner_wait))
+        elif run.turn == 0 and run.preparation is not None:
+            lines.append(
+                f"Review the preparation log at {run.preparation['log']} "
+                f"and the checkout at {run.worktree}."
+            )
+        elif preview.refusal.variant in ("collected", "complete") or (
+            run.turn_state == record.SENT
+            and state is not None
+            and preview.refusal.variant != "uncertain"
+        ):
+            lines.append(_recover_orphan_text(run.id))
+        else:
+            lines.append(f"Review the run in a terminal.\nemb run --status {run.id}")
+        return "\n\n".join(lines)
+    lines.append(
+        "Closing keeps the run record and turn history and ends any remaining session."
+    )
+    try:
+        temporary = paths.run_tmp_dir(run.id, run.env)
+    except ValueError:
+        pass  # Legacy ids without a suffix have no run-temporary path.
+    else:
+        lines.append(
+            f"Ember removes run-temporary files at {temporary} "
+            "when ownership can be verified."
+        )
+    if not run.read_only:
+        branch = f" and the branch {run.branch}" if run.branch else ""
+        lines.append(
+            f"Ember keeps the editing worktree at {run.worktree}, including "
+            f"local changes{branch}."
+        )
+    elif run.detached:
+        lines.append(
+            f"Ember removes the read-only worktree at {run.worktree} "
+            "only if its ownership and clean state can be verified."
+        )
+    else:
+        lines.append(f"Ember keeps the source checkout at {run.worktree}.")
+    return "\n\n".join(lines)
+
+
+def _recover_orphan_text(run_id: str) -> str:
+    return (
+        "Review and recover the turn in a terminal, then try again.\n"
+        f"emb run --recover {run_id}"
+    )
 
 
 def read_failure(reason: str) -> str:
@@ -460,7 +571,7 @@ DETAIL_INDENT = theme.CONTROL_SM + COLUMN_GAP
 TYPE_ICONS = {"Run": "user", "Flow": "users", "Panel": "users-three"}
 TYPE_ICON_SIZE = 20
 ROW_BUTTON_ICON_SIZE = 16
-CODE_ROWS = ("Id", "Repository", "Branch")
+CODE_ROWS = ("Id", "Repository", "Branch", "Last commit")
 
 
 def _expand_control() -> QPushButton:
@@ -718,7 +829,10 @@ def _task_status(task: Mapping[str, Any]) -> str:
 
 
 def _run_rows(
-    run: Run, owner: FlowItem | PanelItem | None, worker: FlowRun | None
+    run: Run,
+    owner: FlowItem | PanelItem | None,
+    worker: FlowRun | None,
+    outcome: Mapping[str, Any],
 ) -> list[tuple[str, str]]:
     rows = [
         ("Branch", branch_text(run)),
@@ -726,14 +840,24 @@ def _run_rows(
             "Turns and commits",
             f"{plural(run.turn, 'turn')}, {plural(len(run.commits), 'commit')}",
         ),
-        ("Last exit", "None" if run.last_exit is None else str(run.last_exit)),
-        ("Last reason", run.last_reason or "None"),
+        *_run_outcome_rows(run, outcome),
         ("Subject", run.subject),
         ("Engine", worker_line(run, show_default_effort=True)),
         ("Sandbox", run.sandbox),
     ]
     if owner is not None:
         rows.append(("Parent", f"{parent_label(owner)} · {item_id(owner)}"))
+    elif run.acknowledged_at is not None and run.parent is not None:
+        rows.append(
+            ("Parent", _parent_reference(run.parent["command"], run.parent["id"]))
+        )
+    if run.acknowledgement_reason is not None:
+        rows.append(("Acknowledgement reason", run.acknowledgement_reason))
+        rows.append(
+            ("Last commit", run.commits[-1] if run.commits else "None recorded")
+        )
+    if run.shutdown_warnings:
+        rows.append(("Process shutdown at close", "\n\n".join(run.shutdown_warnings)))
     state = record.parent_state(run)
     if state.state == record.PARENT_LEAD:
         rows.append(("Wait", f"Waiting for the lead's answer to flow {state.id}"))
@@ -762,6 +886,24 @@ def _run_rows(
                 ]
             )
     return rows
+
+
+def _run_outcome_rows(run: Run, outcome: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Use the saved worker outcome for an acknowledged run."""
+    command_exit = "None" if run.last_exit is None else str(run.last_exit)
+    command_reason = run.last_reason or "None"
+    if run.acknowledged_at is None:
+        return [("Last exit", command_exit), ("Last reason", command_reason)]
+    state, code = outcome.get("state"), outcome.get("exit")
+    return [
+        ("Last turn state", "Unknown" if state is None else state.capitalize()),
+        ("Last command exit", command_exit)
+        if code is None
+        else ("Last turn exit", str(code)),
+        ("Last command reason", command_reason)
+        if state is None
+        else ("Last turn reason", outcome.get("reason") or "None"),
+    ]
 
 
 def _flow_rows(item: FlowItem, workers: Sequence[Run]) -> list[tuple[str, str]]:
@@ -888,6 +1030,7 @@ class _OverviewRow(QWidget):
         self.readable_workers: Sequence[Run] = ()
         self.child_rows: dict[str, _OverviewRow] = {}
         self.expanded = False
+        self.last_turn: dict[str, Any] = {}
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(12)
@@ -954,6 +1097,15 @@ class _OverviewRow(QWidget):
             screen.column_widths.minimum,
         )
         outer.addLayout(self.columns)
+        self.move_to_finished: QPushButton | None = None
+        if isinstance(item, Run):
+            self.move_to_finished = button("Move to Finished…", "secondary", size="sm")
+            self.move_to_finished.setAccessibleName(f"Move run {self.id} to Finished")
+            self.move_to_finished.clicked.connect(
+                lambda: screen.move_to_finished(self.id)
+            )
+            outer.addWidget(self.move_to_finished, 0, Qt.AlignmentFlag.AlignRight)
+            self.move_to_finished.hide()
         self.body = QWidget()
         body = QVBoxLayout(self.body)
         body.setContentsMargins(0, 0, 0, 0)
@@ -1030,6 +1182,10 @@ class _OverviewRow(QWidget):
     ) -> None:
         """Update the columns and any displayed details for this record."""
         self.item = item
+        if isinstance(item, Run) and item.acknowledged_at is not None:
+            self.last_turn = _last_turn(item)
+            if owner is not None and item_id(owner) != (item.parent or {}).get("id"):
+                owner = None
         self.owner = owner
         self.readable_workers = workers
         self.worker = (
@@ -1052,6 +1208,9 @@ class _OverviewRow(QWidget):
         self.open_button.setVisible(live)
         if self.detail_terminal is not None:
             self.detail_terminal.setVisible(live)
+        if self.move_to_finished is not None:
+            self.move_to_finished.setVisible(live and text == BADGES[ORPHANED][0])
+            self.move_to_finished.setEnabled(not self.overview._orphan_busy)
         self.update_elapsed()
         if self.expanded:
             self._draw_details()
@@ -1093,6 +1252,13 @@ class _OverviewRow(QWidget):
 
     def update_elapsed(self, now: float | None = None) -> None:
         """Show live elapsed time or the completed duration."""
+        if isinstance(self.item, Run) and self.item.acknowledged_at is not None:
+            duration = _last_turn_duration(self.last_turn)
+            self.time_label.setText(duration)
+            label = f"Last turn duration · {duration}"
+            self.time_label.setToolTip(label)
+            self.time_label.setAccessibleName(label)
+            return
         started = item_started(self.item)[0]
         ended = _finished_at(self.item)
         value = (
@@ -1102,6 +1268,7 @@ class _OverviewRow(QWidget):
         )
         self.time_label.setText(value)
         self.time_label.setToolTip(value)
+        self.time_label.setAccessibleName(value)
 
     def _detail_rows(self) -> list[tuple[str, str]]:
         item = self.item
@@ -1121,7 +1288,12 @@ class _OverviewRow(QWidget):
             ("Progress", progress),
         ]
         if isinstance(item, Run):
-            return shared + _run_rows(item, self.owner, self.worker)
+            if item.acknowledged_at is not None:
+                shared[3:4] = [
+                    ("Acknowledged", when(item.acknowledged_at)),
+                    ("Last turn duration", _last_turn_duration(self.last_turn)),
+                ]
+            return shared + _run_rows(item, self.owner, self.worker, self.last_turn)
         if isinstance(item, FlowItem):
             return shared + _flow_rows(item, self.readable_workers)
         return shared + [("Worker", worker), ("Effort", effort)] + _panel_rows(item)
@@ -1404,7 +1576,7 @@ class OverviewScreen(QWidget):
         layout.addLayout(self.denied_area)
         self.denied_notices: dict[str, _DeniedNotice] = {}
         self._moving_hidden = False
-        self._denied_dialog: _PruneDialog | None = None
+        self._denied_dialog: _OverviewDialog | None = None
 
         self.unreadable_alert = Alert("info", unreadable_line(0))
         self.unreadable_alert.hide()
@@ -1472,7 +1644,7 @@ class OverviewScreen(QWidget):
                 "Status",
                 self.status_filter,
                 "All statuses",
-                ("Done", "Incomplete", "Failed"),
+                ("Done", ACKNOWLEDGED, "Incomplete", "Failed"),
             ),
             (
                 "Engine",
@@ -1510,7 +1682,9 @@ class OverviewScreen(QWidget):
         theme.signals.changed.connect(self._draw_clear_icon)
         self._shown_finished: tuple[str, ...] = ()
         self._clearing = False
-        self._prune_dialog: _PruneDialog | None = None
+        self._prune_dialog: _OverviewDialog | None = None
+        self._orphan_dialog: _OverviewDialog | None = None
+        self._orphan_busy = False
         layout.addWidget(self.finished_card)
         layout.addStretch(1)
 
@@ -1690,6 +1864,105 @@ class OverviewScreen(QWidget):
         """Read the flow and panel records again now."""
         self.records.reload()
 
+    def move_to_finished(self, run_id: str) -> None:
+        """Read the run before asking for an acknowledgement."""
+        if self._orphan_busy:
+            return
+        self._set_orphan_busy(True)
+        self.context.preview_orphan_close(
+            run_id, self._show_orphan_preview, self._orphan_failed
+        )
+
+    def _set_orphan_busy(self, busy: bool) -> None:
+        self._orphan_busy = busy
+        for row in self._rows.values():
+            if row.move_to_finished is not None:
+                row.move_to_finished.setEnabled(not busy)
+
+    def _show_orphan_preview(self, preview: run_core.OrphanClosePreview) -> None:
+        report = _orphan_preview_text(preview)
+        if preview.refusal is not None:
+            self._show_orphan_dialog("Run is still open", report)
+            return
+        self._show_orphan_dialog(
+            "Move run to Finished?",
+            report,
+            action=("Acknowledge and close", lambda: self._acknowledge_orphan(preview)),
+        )
+
+    def _acknowledge_orphan(
+        self,
+        preview: run_core.OrphanClosePreview,
+        *,
+        previous: run_core.OrphanCloseReport | None = None,
+    ) -> None:
+        def retry_action(
+            report: run_core.OrphanCloseReport,
+        ) -> tuple[str, Callable[[], None]]:
+            return (
+                "Retry file cleanup",
+                lambda: self._acknowledge_orphan(preview, previous=report),
+            )
+
+        def closed(report: run_core.OrphanCloseReport) -> None:
+            warnings = "\n\n".join(
+                (*report.shutdown_warnings, *report.cleanup_warnings)
+            )
+            if warnings:
+                self._show_orphan_dialog(
+                    "Run moved to Finished" if previous is None else "Run is closed",
+                    f"{preview.run.id} was acknowledged and closed.\n\n{warnings}",
+                    action=retry_action(report) if report.cleanup_warnings else None,
+                )
+            else:
+                self._set_orphan_busy(False)
+
+        def failed(error: Exception) -> None:
+            if previous is not None:
+                self._show_orphan_dialog(
+                    "Could not retry file cleanup",
+                    "\n\n".join((str(error), *previous.shutdown_warnings)),
+                    action=retry_action(previous),
+                )
+            else:
+                self._orphan_failed(error)
+
+        self.context.acknowledge_orphan(preview, closed, failed)
+
+    def _orphan_failed(self, error: Exception) -> None:
+        report = sentence(str(error)) or type(error).__name__
+        if isinstance(error, run_core.RunError) and error.variant in (
+            "collected",
+            "complete",
+        ):
+            run_id = error.context.get("run")
+            if isinstance(run_id, str):
+                report += "\n\n" + _recover_orphan_text(run_id)
+        self._show_orphan_dialog("Could not close run", report)
+
+    def _show_orphan_dialog(
+        self,
+        title: str,
+        report: str,
+        *,
+        action: tuple[str, Callable[[], None]] | None = None,
+    ) -> None:
+        dialog = _OverviewDialog(
+            title, report, self, action=action[0] if action else None, orphan=True
+        )
+        self._orphan_dialog = dialog
+
+        def finished(answer: int) -> None:
+            self._orphan_dialog = None
+            dialog.deleteLater()
+            if action is not None and answer == QDialog.DialogCode.Accepted:
+                action[1]()
+                return
+            self._set_orphan_busy(False)
+
+        dialog.finished.connect(finished)
+        dialog.open()
+
     def _update_clear(self) -> None:
         """Show Clear only while records are shown; it waits out a pending clear.
 
@@ -1712,13 +1985,13 @@ class OverviewScreen(QWidget):
             if result.errors or not result.removed:
                 self._show_prune_result(result, dry_run=True)
                 return
-            dialog = _PruneDialog(
+            dialog = _OverviewDialog(
                 "Remove finished records?",
                 "Remove these records and their logs? "
                 "Branches and worktrees are kept.\n\n"
                 + prune_text(result, dry_run=True),
                 self,
-                confirm=True,
+                action="Remove",
             )
             self._prune_dialog = dialog
 
@@ -1752,7 +2025,7 @@ class OverviewScreen(QWidget):
         self, result: prune.Result, *, dry_run: bool = False
     ) -> None:
         """Show removal results or a warning, then reload both record models."""
-        dialog = _PruneDialog(
+        dialog = _OverviewDialog(
             "Warning: could not clear all records"
             if result.errors
             else "Clear finished records",
@@ -1910,6 +2183,8 @@ class OverviewScreen(QWidget):
         chain.append(row.expand_button)
         if not row.open_button.isHidden():
             chain.append(row.open_button)
+        if row.move_to_finished is not None and not row.move_to_finished.isHidden():
+            chain.append(row.move_to_finished)
         if row.expanded:
             if row.detail_terminal is not None and not row.detail_terminal.isHidden():
                 chain.append(row.detail_terminal)
@@ -2094,18 +2369,12 @@ class OverviewScreen(QWidget):
         """Confirm the folder's read permission for every future worker."""
         if self._denied_dialog is not None:
             return
-        dialog = _PruneDialog(
+        dialog = _OverviewDialog(
             "Allow reading?",
             f"Every future worker can read {path}. No worker can change it.",
             self,
-            confirm=True,
+            action="Allow reading",
         )
-        for action in dialog.buttons.buttons():
-            if (
-                dialog.buttons.buttonRole(action)
-                == QDialogButtonBox.ButtonRole.AcceptRole
-            ):
-                action.setText("Allow reading")
         self._denied_dialog = dialog
 
         def confirmed(answer: int) -> None:

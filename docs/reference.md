@@ -855,10 +855,13 @@ stays writable. Codex walks `/tmp` and denies every other entry matching
 flow accepts a task, Ember cleans the sandboxed Codex writer's folder only
 if the run is open and its turn is collected or committed. A writer whose
 turn is still running keeps its files at acceptance. Cleanup keeps `config`,
-`data`, `state` and every top-level entry whose name starts with `codex-`.
+`data`, `state`, the `.ember-run-owner` file containing the full run id,
+and every top-level entry whose name starts with `codex-`.
 It removes all other entries, unlinking symlinks without following them.
 A removal error prints a warning and the flow continues. Ember removes the
-whole folder on close, worktree removal or record pruning. An unscoped prune also removes matching
+whole folder on close, worktree removal or record pruning. Hand-merge
+reconciliation and orphan acknowledgement keep the folder and report a
+warning if its ownership marker is missing or does not match. An unscoped prune also removes matching
 folders no record names, only when owned by the current user, not symlinks, and every record
 could be read. It also sweeps unrecorded entries in
 `$XDG_CACHE_HOME/ember/tmp` from 0.20.0 under the same record-readability rule.
@@ -3074,6 +3077,15 @@ merge when the flow branch does not hold `merge_tip`, and the runner
 refuses it again for either reason. "Holds" is the
 containment test cleanup uses: the commit is an ancestor of the flow branch,
 or merging it changes nothing.
+
+After a hand merge, the runner saves the landing commit and schedules the
+flow check before attempting cleanup. It closes the writer without force
+when the writer still matches the approved turn and tip and the turn is
+settled. A missing session alone does not qualify a writer for closure.
+If the approved turn was not recorded, the writer stays open. A closed
+writer's dirty or locked checkout stays in place. Cleanup removes only
+this writer's eligible checkout and branch. The task's cleanup report
+shows the run status, what remains and the reason for a `kept` result.
 
 `--review` collects any running writer turn before a fresh review budget.
 An optional reviewer applies to this task from then on. `--worker` closes
@@ -5385,6 +5397,22 @@ time and id, with update time used when end time is absent. Its cap of
 twenty applies to top-level rows across runs, flows and panels. Each empty
 section shows its empty state.
 
+An Orphaned row offers **Move to Finished…**. The confirmation names the
+parent, last turn and commit, session state, and what closing will keep
+or remove. **Acknowledge and close** rechecks the parent, owner decisions,
+turn collection and session before closing. If the parent has resumed or
+the work is unsettled, the run stays open and Overview shows the reason.
+Closing keeps an editing run's branch, checkout, local changes and turn
+history. Ember removes its temporary directory when it can verify the
+directory belongs to that run. If file cleanup fails after close, Overview
+shows the retained path and offers **Retry file cleanup**.
+
+An acknowledged run appears once at the top level of Finished, ordered
+by acknowledgement time even if its parent is absent or outside the newest
+twenty. Its details show the parent reference, acknowledgement time and
+reason, and recorded worker outcome. Its Time column shows the last
+turn's recorded duration, or `Unknown` when unavailable.
+
 When run records refresh, Overview shows one warning if `/tmp` has fewer
 than 50,000 free inodes or less than 256 MiB free.
 
@@ -5409,9 +5437,9 @@ shows beside the pickers. Whether it is open is kept in `app.json` as
 `finished_open` and restored when the app starts.
 
 Finished filters this capped list with three pickers: Type (All types, Run,
-Flow, Panel), Status (All statuses, Done, Incomplete, Failed) and Engine (All
-engines, Codex, OpenCode, Claude).
-The filters combine and test top-level rows: Run selects standalone runs,
+Flow, Panel), Status (All statuses, Done, Closed · acknowledged, Incomplete,
+Failed) and Engine (All engines, Codex, OpenCode, Claude).
+The filters combine and test top-level rows: Run selects top-level runs,
 Status matches the parent's own chip, and a flow or panel matches Engine
 when any of its readable runs, nested or shown in Live, used that engine.
 A parent without readable runs matches only Engine=all. Filters start at
@@ -5492,7 +5520,8 @@ and show hours and minutes from an hour on, for example `1 h 30 min`.
 | Waiting for the lead | A run's `waiting`, a flow's `stopped`, or a starting, running or waiting run whose parent state is `lead` or `resume` | Amber |
 | Orphaned | A run whose parent state is `orphaned` in `emb run --status` | Amber |
 | At capacity, At usage limit, Waiting for provider | A running run whose sent turn has a saved provider wait of kind `capacity`, `usage_limit` or `outage` | Amber |
-| Done | A run's `closed`, a flow or panel's `done` | Green |
+| Done | A run's `closed` without an acknowledgement, a flow or panel's `done` | Green |
+| Closed · acknowledged | A closed run with a recorded acknowledgement | Grey |
 | Incomplete | A panel's `incomplete`, a flow's `cancelled` | Purple |
 | Failed | `failed`, a gone flow runner or panel process | Red |
 

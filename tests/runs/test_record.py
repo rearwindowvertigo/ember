@@ -4,10 +4,11 @@ import stat
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
-from ember import paths
+from ember import paths, processes
 from ember.flows import plan
 from ember.flows import record as flows
 from ember.panels import members as panel_members
@@ -106,6 +107,49 @@ def test_save_and_load_round_trip(env: dict[str, str]) -> None:
 def test_missing_run(env: dict[str, str]) -> None:
     with pytest.raises(record.RecordMissingError):
         record.load("codex-20260101-120000-000000", env)
+
+
+def test_acknowledgement_round_trips_and_old_records_load(env: dict[str, str]) -> None:
+    closed = replace(_run(env), status=record.CLOSED)
+    record.save(closed)
+    old = record.load(closed.id, env)
+    assert old.acknowledged_at is None and old.acknowledgement_reason is None
+    assert not old.shutdown_warnings
+    acknowledged = replace(
+        closed,
+        acknowledged_at=0,
+        acknowledgement_reason="The parent flow is done.",
+        shutdown_warnings=("Review the worker's remaining processes.",),
+    )
+    record.save(acknowledged)
+    assert record.load(closed.id, env) == acknowledged
+    assert record.load(closed.id, env).to_json()["acknowledged_at"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("status", "at", "reason"),
+    [
+        (record.WAITING, 15, "Parent ended"),
+        (record.CLOSED, None, "Parent ended"),
+        (record.CLOSED, 15, None),
+        (record.CLOSED, 15, " "),
+        (record.CLOSED, -1, "Parent ended"),
+        (record.CLOSED, float("inf"), "Parent ended"),
+        (record.CLOSED, True, "Parent ended"),
+    ],
+)
+def test_rejects_invalid_acknowledgement(
+    env: dict[str, str], status: str, at: object, reason: str | None
+) -> None:
+    run = _run(env)
+    data = {
+        **run.to_json(),
+        "status": status,
+        "acknowledged_at": at,
+        "acknowledgement_reason": reason,
+    }
+    with pytest.raises(record.RecordError, match="invalid acknowl"):
+        record.from_json(data, run.folder, env)
 
 
 @pytest.mark.parametrize(
@@ -697,6 +741,21 @@ def test_flow_parent_state(
         flow["id"] if expected == record.PARENT_LEAD else None
     )
     assert record.orphaned(run) is (expected == record.PARENT_ORPHANED)
+
+
+def test_stopped_flow_owns_listed_writer_with_unreadable_starter(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow = _flow(env, tmp_path, "stopped")
+    run = _flow_run(env, flow, record.WAITING)
+    monkeypatch.setattr(
+        processes, "running", Mock(side_effect=ValueError("unreadable"))
+    )
+    assert record.parent_state(run).state == record.PARENT_UNKNOWN
+    flow["tasks"][0]["writer_run"] = run.id
+    flows.save(flow, env)
+    assert record.waiting_for_flow(run) == flow["id"]
+    assert not record.orphaned(run)
 
 
 @pytest.mark.parametrize("key", ["run", "preparation_run"])

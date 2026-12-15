@@ -107,6 +107,7 @@ _TASK_FIELDS = {
     "worktree": "str?",
     "task_base": "str?",
     "head": "str?",
+    "head_turn": "int?",
     "round": "int",
     "reviews": "[dict]",
     "reviewer_run": "str?",
@@ -117,8 +118,11 @@ _TASK_FIELDS = {
     "entry": "str?",
     "answer": "int?",
     "merge_tip": "str?",
+    "merge_target_tip": "str?",
+    "merge_turn": "int?",
     "merge_commit": "str?",
     "cleanup": "[dict]",
+    "cleanup_pending": "bool",
 }
 _WORKER_FIELDS = {"engine": "str", "model": "str", "effort": "str?", "source": "str"}
 
@@ -162,6 +166,7 @@ def _new_task(plan: Plan, specification: Task) -> dict[str, Any]:
         writer_check=writer_check_json(plan.writer_check_for(specification)),
         status="pending",
         round=0,
+        cleanup_pending=False,
     )
     for key in (
         "reviews",
@@ -404,6 +409,9 @@ def _validate(flow_id: str, flow: object) -> None:
             raise FlowError(flow_id, f"task {task['id']} has an invalid entry")
         if task["round"] < 0:
             raise FlowError(flow_id, f"task {task['id']} has an invalid round")
+        for key in ("head_turn", "merge_turn"):
+            if task[key] is not None and task[key] < 1:
+                raise FlowError(flow_id, f"task {task['id']} has an invalid {key}")
         if task.get("preparation_blocked") not in (
             None,
             "writer",
@@ -465,6 +473,10 @@ def load(flow_id: str, env: Mapping[str, str] | None = None) -> dict[str, Any]:
                 if isinstance(task, dict):
                     task.setdefault("corrections", [])
                     task.setdefault("writer_check", None)
+                    task.setdefault("head_turn", None)
+                    task.setdefault("merge_target_tip", None)
+                    task.setdefault("merge_turn", None)
+                    task.setdefault("cleanup_pending", False)
     _validate(flow_id, value)
     if choices.OPENCODE_ID_FORMAT not in value:
         for row in (value, *value["tasks"]):

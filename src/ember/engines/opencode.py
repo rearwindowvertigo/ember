@@ -230,11 +230,12 @@ def boot_identity() -> str:
     return boot
 
 
-def process_identity(pid: int) -> dict[str, Any]:
+def process_identity(pid: int, *, boot_id: str | None = None) -> dict[str, Any]:
     """Return what identifies a live process across process id reuse.
 
     Args:
         pid: The process id.
+        boot_id: The already verified boot id, if read by the caller.
 
     Returns:
         `{"pid", "boot_id", "start_time"}`.
@@ -248,7 +249,7 @@ def process_identity(pid: int) -> dict[str, Any]:
     """
     if pid <= 1:
         raise ValueError(f"{pid} is not a server process id")
-    boot = boot_identity()
+    boot = boot_identity() if boot_id is None else boot_id
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     if fields[0] in ("Z", "X"):
         raise ProcessLookupError(pid)
@@ -525,14 +526,18 @@ class OpenCodeDriver(Driver):
         if not self._has_identity(state):
             return UNVERIFIED
         identity = state["server"]
+        try:
+            boot = boot_identity()
+        except OSError, ValueError:
+            return UNVERIFIED
         handle = None
         try:
-            if identity["boot_id"] != boot_identity():
+            if identity["boot_id"] != boot:
                 return STOPPED
             pid = int(identity["pid"])
             if stop:
                 handle = os.pidfd_open(pid, 0)
-            current = process_identity(pid)
+            current = process_identity(pid, boot_id=boot)
             if any(
                 str(identity.get(key)) != str(value) for key, value in current.items()
             ):
@@ -854,20 +859,48 @@ class OpenCodeDriver(Driver):
         state = self._state(run)
         if not self._has_identity(state):
             return IdleState(engines.UNKNOWN, "the server's process was not recorded")
+        return self._session_activity(run, state)
+
+    def _session_activity(
+        self, run: Run, state: Mapping[str, Any], *, server_wide: bool = False
+    ) -> IdleState:
+        """Read activity in the run's session or every session before close."""
         statuses = self._get(run, "/session/status", dict)
-        session = state.get("session")
-        current = statuses.get(session) if statuses is not None else None
-        if statuses is None or (
-            session in statuses
-            and (
-                not isinstance(current, dict)
-                or not isinstance(current.get("type"), str)
-            )
-        ):
+        if statuses is None:
             return IdleState(engines.UNKNOWN, "cannot read the session status")
-        if isinstance(current, dict) and current["type"] != "idle":
-            return IdleState(engines.BUSY, "a turn is running")
+        session = state.get("session")
+        for session_id, current in statuses.items():
+            if not server_wide and session_id != session:
+                continue
+            if not isinstance(current, dict) or not isinstance(
+                current.get("type"), str
+            ):
+                return IdleState(engines.UNKNOWN, "cannot read the session status")
+            if current["type"] != "idle":
+                reason = (
+                    "a turn is running"
+                    if session_id == session
+                    else "another session on the OpenCode server is active"
+                )
+                return IdleState(engines.BUSY, reason)
         return IdleState(engines.IDLE)
+
+    def close_activity(self, run: Run, *, pane_live: bool) -> IdleState | None:
+        """Check every server session before ending the backend and view."""
+        server = self._server_process(run)
+        if server == STOPPED:
+            if not pane_live:
+                return None
+            return IdleState(
+                engines.UNKNOWN,
+                "the OpenCode server has stopped and its pane is still live. "
+                "Review the pane in Terminal and exit it when ready.",
+            )
+        if server == UNVERIFIED:
+            return IdleState(
+                engines.UNKNOWN, "cannot verify the OpenCode server's process"
+            )
+        return self._session_activity(run, self._state(run), server_wide=True)
 
     def foreign_input(self, run: Run) -> str | None:
         """Look for user messages in the session that the driver did not send.

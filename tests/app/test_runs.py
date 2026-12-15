@@ -177,6 +177,45 @@ def test_live_and_finished_order(env: dict[str, str], qtbot: QtBot) -> None:
     model.stop()
 
 
+def test_finished_order_uses_the_acknowledgement_after_reload(
+    env: dict[str, str], qtbot: QtBot
+) -> None:
+    old = write_run(
+        make_run(
+            env,
+            status=record.WAITING,
+            turn_state=record.COMMITTED,
+            started_at=10,
+            updated_at=11,
+        )
+    )
+    finished = write_run(
+        make_run(
+            env,
+            "codex-20260101-120000-001122",
+            status=record.CLOSED,
+            ended_at=40,
+            updated_at=40,
+        )
+    )
+    model = _model(env, qtbot)
+    assert model.live() == [old]
+    with qtbot.waitSignal(model.changed):
+        acknowledged = write_run(
+            replace(
+                old,
+                status=record.CLOSED,
+                ended_at=12,
+                updated_at=13,
+                acknowledgement_reason="The parent flow is done.",
+                acknowledged_at=50,
+            )
+        )
+    assert [run.id for run in model.finished()] == [acknowledged.id, finished.id]
+    assert model.live() == []
+    model.stop()
+
+
 def test_newly_failed_turn_is_reported_once(env: dict[str, str], qtbot: QtBot) -> None:
     old = write_run(
         make_run(env, "claude-20260101-090000-aaaaaa", engine="claude", status="failed")

@@ -9,7 +9,7 @@ import http.client
 import json
 import secrets
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -23,7 +23,6 @@ from ember.engines.opencode import (
     DOWN,
     GIT_DENIED,
     HOST,
-    UNKNOWN,
     UP,
     OpenCodeDriver,
     _RefusedError,
@@ -442,21 +441,19 @@ class OpenCode2Driver(OpenCodeDriver):
         ]
         return TurnOutcome(engines.DONE, reply="\n".join(texts))
 
-    def idle_state(self, run: Run) -> IdleState:
-        """Return idle, busy or unknown from the private server and active sessions."""
-        server = self._server_state(run)
-        if server == DOWN:
-            return IdleState(engines.IDLE, "the server is not running")
-        if server == UNKNOWN:
-            return IdleState(engines.UNKNOWN, "cannot tell whether the server runs")
-        state = self._state(run)
-        if not self._has_identity(state):
-            return IdleState(engines.UNKNOWN, "the server's process was not recorded")
+    def _session_activity(
+        self, run: Run, state: Mapping[str, Any], *, server_wide: bool = False
+    ) -> IdleState:
+        """Read the v2 active-session map."""
         active = self._active(run)
         if active is None:
             return IdleState(engines.UNKNOWN, "cannot read the session status")
         if self._session(state) in active:
             return IdleState(engines.BUSY, "a turn is running")
+        if server_wide and active:
+            return IdleState(
+                engines.BUSY, "another session on the OpenCode server is active"
+            )
         return IdleState(engines.IDLE)
 
     def _user_ids(self, run: Run) -> list[str]:

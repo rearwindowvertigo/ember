@@ -26,6 +26,7 @@ import os
 import re
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -110,9 +111,12 @@ class GitFailedError(BranchError):
 class _KeepError(Exception):
     """A reason to keep a branch, with the line that resolves it."""
 
-    def __init__(self, reason: str, line: str | None) -> None:
+    def __init__(
+        self, reason: str, line: str | None, *, observed_worktree: Path | None = None
+    ) -> None:
         super().__init__(reason)
         self.line = line
+        self.observed_worktree = observed_worktree
 
 
 @dataclass(frozen=True)
@@ -138,11 +142,14 @@ class Result:
     claim: str | None = None
     """The recorded claim id, or `None` when none is recorded."""
 
+    observed_worktree: Path | None = None
+    """The registered checkout when the branch is held at a different path."""
+
     def to_json(self) -> dict[str, Any]:
         """Return the result as a JSON-ready dict.
 
         Returns:
-            `branch`, `run`, `action`, `reason`, `next` and `claim`.
+            The cleanup result, including the observed checkout when it moved.
         """
         return {
             "branch": self.branch,
@@ -151,6 +158,11 @@ class Result:
             "reason": self.reason,
             "next": self.next,
             "claim": self.claim,
+            **(
+                {"observed_worktree": str(self.observed_worktree)}
+                if self.observed_worktree is not None
+                else {}
+            ),
         }
 
     def text(self) -> str:
@@ -447,6 +459,33 @@ class Repository:
         valid = self.git("check-ref-format", f"refs/heads/{branch}").returncode == 0
         return valid and self.tip(branch) is not None
 
+    def inspect_branch(
+        self, branch: str, *, require_direct: bool = False
+    ) -> str | None:
+        """Resolve an exact branch ref, distinguishing absence from query failure."""
+        ref = f"refs/heads/{branch}"
+        result = self.git(
+            "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref
+        )
+        if result.returncode or result.stderr.strip():
+            raise GitFailedError(
+                exits.WORKTREE_FAILED,
+                f"cannot inspect {branch}: {_git_message(result)}",
+                f"next: git -C {self.top} branch --list",
+            )
+        for line in result.stdout.splitlines():
+            name, oid, symref = line.split(" ", 2)
+            if name != ref:
+                continue
+            if symref and require_direct:
+                raise BranchError(
+                    exits.REFUSED,
+                    f"{branch} is a symbolic ref to {symref}",
+                    f"next: git -C {self.top} symbolic-ref {ref}",
+                )
+            return oid
+        return None
+
     def remote_tip(self, ref: str) -> str | None:
         """Return a remote-tracking ref's commit.
 
@@ -490,8 +529,10 @@ class Repository:
             return None
         return short
 
-    def worktrees(self) -> list[Worktree]:
+    def worktrees(self, *, locked: bool = False) -> list[Worktree]:
         """List the repository's worktrees.
+
+        With `locked`, the caller already holds the repository worktree lock.
 
         Returns:
             Every worktree, the main checkout first.
@@ -499,7 +540,8 @@ class Repository:
         Raises:
             GitFailedError: `git worktree list` failed.
         """
-        result = self.git("worktree", "list", "--porcelain", "-z")
+        args = ("worktree", "list", "--porcelain", "-z")
+        result = _git(self.top, *args, env=self.env) if locked else self.git(*args)
         if result.returncode:
             raise GitFailedError(
                 exits.WORKTREE_FAILED,
@@ -1125,8 +1167,131 @@ class Cleanup:
                 branch, run_id, folder, present, tip, target_tip, parts
             )
 
+    def verify_writer(
+        self, run: Run, branch: str, worktree: str, approved: str
+    ) -> None:
+        """Require this writer's recorded checkout and an unchanged approved ref."""
+        match = WORKER_BRANCH.fullmatch(branch)
+        next_line = f"next: emb run --status {run.id}"
+        if (
+            match is None
+            or (match["engine"], match["run"]) != (run.engine, run.id)
+            or run.read_only
+            or (run.branch, run.worktree) != (branch, worktree)
+        ):
+            raise BranchError(
+                exits.REFUSED,
+                f"{run.id} does not own {branch} at {worktree}",
+                next_line,
+            )
+        mismatch = self._mismatch(
+            run.id, worktree, run.main or run.repo, run.common, require_common=True
+        )
+        if mismatch:
+            raise BranchError(exits.REFUSED, mismatch, next_line)
+        self._approved_tips(branch, approved)
+
+    def _approved_tips(self, branch: str, approved: str) -> tuple[str | None, str]:
+        """Read the named ref and require the flow target still holds its work."""
+        assert self.target is not None
+        tip = self.repo.inspect_branch(branch, require_direct=True)
+        target = self.repo.inspect_branch(self.target, require_direct=True)
+        if tip is not None and tip != approved:
+            raise BranchError(
+                exits.REFUSED,
+                f"{branch} moved from {approved} to {tip}",
+                f"next: git -C {self.repo.top} log -1 {branch}",
+            )
+        if target is None or not self._contained(approved, target):
+            raise BranchError(
+                exits.REFUSED,
+                f"cannot verify {approved} is contained in {self.target}",
+                f"next: git -C {self.repo.top} log --first-parent {self.target}",
+            )
+        return tip, target
+
+    def remove_settled_writer(
+        self, run: Run, approved: str, *, precondition: Callable[[Run], None]
+    ) -> Result:
+        """Remove only an approved closed writer's worktree and branch."""
+        branch, folder = run.branch, Path(run.worktree)
+        assert branch is not None and self.target is not None
+        parts: list[str] = []
+        try:
+            with self._removal_lock(run, strict_session=True) as current:
+                assert current is not None
+                precondition(current)
+                with paths.worktree_lock(self.repo.common, self.repo.env):
+                    tip, target = self._approved_tips(branch, approved)
+                    if self._check_worktree(branch, folder, scoped=True):
+                        if tip is None:
+                            raise _KeepError(
+                                f"{branch} is missing and its worktree is registered",
+                                f"next: git -C {folder} status --short",
+                            )
+                        if folder.is_dir():
+                            self._check_writer_index(current)
+                        self._git_step(
+                            ["worktree", "remove", "--", str(folder)],
+                            f"removing the worktree {folder}",
+                            f"git -C {self.repo.main} worktree remove {folder}",
+                            worktree_locked=True,
+                        )
+                        if self._check_worktree(branch, folder, scoped=True):
+                            raise _KeepError(
+                                f"the worktree {folder} is still registered",
+                                f"next: git -C {self.repo.top} worktree list",
+                            )
+                        parts.append(f"removed worktree {folder}")
+                    if tip is not None:
+                        if (
+                            self.repo.inspect_branch(self.target, require_direct=True)
+                            != target
+                        ):
+                            raise _KeepError(
+                                f"{self.target} moved", f"next: {self.again}"
+                            )
+                        self._delete_branch(branch, tip, no_deref=True)
+                        if self.repo.inspect_branch(branch) is not None:
+                            raise _KeepError(
+                                f"{branch} still exists after deletion",
+                                f"next: {self.again}",
+                            )
+                        parts.append(f"deleted {branch} at {tip}")
+        except (_KeepError, BranchError) as error:
+            return Result(
+                branch,
+                run.id,
+                KEPT,
+                "; ".join([*parts, str(error)]),
+                error.line,
+                run.claim,
+                observed_worktree=(
+                    error.observed_worktree if isinstance(error, _KeepError) else None
+                ),
+            )
+        reason = "; ".join(parts) or "the worktree and branch are already absent"
+        return Result(branch, run.id, REMOVED, reason, None, run.claim)
+
+    def _check_writer_index(self, run: Run) -> None:
+        """Keep a checkout when index flags could hide tracked file changes."""
+        folder = run.worktree
+        line = f"next: git -C {shlex.quote(folder)} ls-files -v"
+        try:
+            hidden = worktrees.hidden_index_changes(run)
+        except OSError as error:
+            raise _KeepError(
+                f"cannot inspect the index of {folder}: {error}", line
+            ) from error
+        if hidden:
+            raise _KeepError(
+                f"the worktree {folder} has index flags that can hide changes", line
+            )
+
     @contextlib.contextmanager
-    def _removal_lock(self, run: Run | None) -> Iterator[None]:
+    def _removal_lock(
+        self, run: Run | None, *, strict_session: bool = False
+    ) -> Iterator[Run | None]:
         """Hold run locks through the removal check and worktree removal."""
         if run is None:
             yield
@@ -1137,12 +1302,21 @@ class Cleanup:
                 record.record_lock(run),
             ):
                 current = record.load(run.id, self.repo.env)
-                reason = worktree_removal_reason(current)
+                if strict_session and current.status != record.CLOSED:
+                    raise _KeepError(
+                        f"{run.id} is {current.status}",
+                        f"next: emb run --status {run.id}",
+                    )
+                reason = worktree_removal_reason(current, strict_session=strict_session)
                 if reason:
-                    raise _KeepError(reason, f"next: emb run --close {run.id}")
-                yield
+                    command = "status" if strict_session else "close"
+                    raise _KeepError(reason, f"next: emb run --{command} {run.id}")
+                yield current
         except (RunError, OSError, record.RecordError) as error:
-            raise _KeepError(str(error), f"next: emb run --close {run.id}") from error
+            command = "status" if strict_session else "close"
+            raise _KeepError(
+                str(error), f"next: emb run --{command} {run.id}"
+            ) from error
 
     def _remove_branch(
         self,
@@ -1171,8 +1345,15 @@ class Cleanup:
         self._git_step(
             ["worktree", "prune"], "git worktree prune", "git worktree prune"
         )
+        self._delete_branch(branch, tip)
+        parts.append(f"deleted at {tip}")
+        return Result(branch, run_id, REMOVED, "; ".join(parts), None)
+
+    def _delete_branch(self, branch: str, tip: str, *, no_deref: bool = False) -> None:
+        """Delete the exact ref only while it still points to `tip`."""
+        options = ("--no-deref",) if no_deref else ()
         deleted = self.repo.git(
-            "update-ref", "-d", f"refs/heads/{branch}", tip, changes=True
+            "update-ref", *options, "-d", f"refs/heads/{branch}", tip, changes=True
         )
         if deleted.returncode:
             if self.repo.tip(branch) != tip:
@@ -1182,11 +1363,15 @@ class Cleanup:
                 f"deleting the branch {branch} failed: {_git_message(deleted)}",
                 f"next: git -C {self.repo.top} branch -d {branch}, then {self.again}",
             )
-        parts.append(f"deleted at {tip}")
-        return Result(branch, run_id, REMOVED, "; ".join(parts), None)
 
-    def _git_step(self, args: list[str], step: str, retry: str) -> None:
-        result = self.repo.git(*args, cwd=self.repo.main, changes=True)
+    def _git_step(
+        self, args: list[str], step: str, retry: str, *, worktree_locked: bool = False
+    ) -> None:
+        result = (
+            _git(self.repo.main, *args, env=self.repo.env, timeout=None)
+            if worktree_locked
+            else self.repo.git(*args, cwd=self.repo.main, changes=True)
+        )
         if result.returncode:
             raise GitFailedError(
                 exits.WORKTREE_FAILED,
@@ -1257,7 +1442,13 @@ class Cleanup:
         return Path(flow["worktree"])
 
     def _mismatch(
-        self, worktree_id: str, worktree: str, checkout: str, common: str | None
+        self,
+        worktree_id: str,
+        worktree: str,
+        checkout: str,
+        common: str | None,
+        *,
+        require_common: bool = False,
     ) -> str | None:
         """Return why a record's worktree and checkout are not this branch's.
 
@@ -1273,33 +1464,60 @@ class Cleanup:
             if common is not None
             else _common(checkout, self.repo.env) or _common(worktree, self.repo.env)
         )
+        if require_common and recorded_common is None:
+            return f"cannot verify the repository of {checkout}"
         if recorded_common is not None and recorded_common != self.repo.common:
             return f"its checkout {checkout} is in another repository"
         return None
 
-    def _check_worktree(self, branch: str, folder: Path | None) -> bool:
+    def _check_worktree(
+        self, branch: str, folder: Path | None, *, scoped: bool = False
+    ) -> bool:
         """Check where the branch is checked out and the branch's worktree.
 
         Args:
             branch: The worker branch.
             folder: The branch's worktree, from its record or `git worktree
                 list`; `None` when it has none.
+            scoped: Require an exact registration for any existing folder and
+                use the worktree lock already held by the caller.
 
         Returns:
             Whether the branch's worktree is there to remove.
         """
         expected = _resolved(folder) if folder is not None else None
         own = None
-        for item in self.repo.worktrees():
+        for item in self.repo.worktrees(locked=scoped):
             path = _resolved(item.path)
             if path == expected:
                 own = item
             elif item.branch == branch:
+                directory = shlex.quote(str(item.path))
                 raise _KeepError(
                     f"checked out in {item.path}",
-                    f"next: git -C {item.path} switch --detach, then {self.again}",
+                    f"next: git -C {directory} switch --detach, then {self.again}",
+                    observed_worktree=item.path,
                 )
-        if folder is None or own is None or own.prunable or not folder.is_dir():
+            elif scoped and expected is not None and path.is_relative_to(expected):
+                raise _KeepError(
+                    f"the worktree {folder} contains registered worktree {item.path}",
+                    f"next: git -C {shlex.quote(str(self.repo.top))} worktree list",
+                )
+        if scoped and folder is not None:
+            try:
+                mode = folder.lstat().st_mode
+            except FileNotFoundError:
+                mode = None
+            if mode is not None and (
+                own is None or not stat.S_ISDIR(mode) or own.prunable
+            ):
+                raise _KeepError(
+                    f"cannot verify worktree {folder}",
+                    f"next: git -C {self.repo.top} worktree list",
+                )
+        if folder is None or own is None:
+            return False
+        if not scoped and (own.prunable or not folder.is_dir()):
             return False
         if own.branch != branch:
             held = own.branch or "a detached HEAD"
@@ -1312,7 +1530,7 @@ class Cleanup:
                 f"the worktree {folder} is locked",
                 f"next: git worktree unlock {folder}, then {self.again}",
             )
-        if self.repo.changes(folder):
+        if folder.is_dir() and self.repo.changes(folder):
             raise _KeepError(
                 f"the worktree {folder} has changes",
                 f"next: git -C {folder} status --short",

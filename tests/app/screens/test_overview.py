@@ -6,6 +6,7 @@ import threading
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QUrl
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 from pytestqt.qtbot import QtBot
 
-from ember import choices, paths, prune, sandbox
+from ember import choices, engines, paths, prune, sandbox, scopes, tmux
 from ember.app import flows, state, theme, tray
 from ember.app.context import AppContext
 from ember.app.screens import overview
@@ -31,7 +32,16 @@ from ember.app.window import MainWindow
 from ember.flows import record as flow_record
 from ember.flows.briefs import REVIEW_FIRST
 from ember.panels import record as panel_record
-from ember.runs import record
+from ember.runs import exits, record
+from ember.runs.core import Core, StartOptions
+from runs.stub_engine import (  # pyrefly: ignore[missing-import]
+    StubDriver,
+    git,
+    kill_sessions,
+    make_env,
+    make_repo,
+    script_path,
+)
 
 from ..test_flows import FLOW, PANEL, make_flow, make_member, make_panel  # pyrefly: ignore[missing-import]
 from ..test_runs import make_run, write_run  # pyrefly: ignore[missing-import]
@@ -1878,7 +1888,7 @@ def test_filters_apply_after_cap_and_ignore_unreadable_workers(
     assert screen._shown_finished == (FLOW,)
 
 
-def wait_prune_dialog(screen: OverviewScreen, qtbot: QtBot) -> overview._PruneDialog:
+def wait_prune_dialog(screen: OverviewScreen, qtbot: QtBot) -> overview._OverviewDialog:
     qtbot.waitUntil(lambda: screen._prune_dialog is not None)
     dialog = screen._prune_dialog
     assert dialog is not None
@@ -2070,8 +2080,8 @@ def test_prune_dialog_scrolls_and_lists_commands(
     previous = theme.current_mode()
     try:
         theme.apply(qapp, mode)
-        dialog = overview._PruneDialog(
-            "Remove finished records?", text, parent, confirm=True
+        dialog = overview._OverviewDialog(
+            "Remove finished records?", text, parent, action="Remove"
         )
         dialog.show()
         qtbot.waitUntil(lambda: dialog.area.verticalScrollBar().maximum() > 0)
@@ -2391,7 +2401,7 @@ def test_rows_line_up_in_fixed_columns(
 
     screen.resize(window_padding + available - 10, 900)
     qtbot.waitUntil(lambda: run.title_label.width() == 150)
-    check_columns(hidden)
+    qtbot.waitUntil(lambda: check_columns(hidden))
     for label in (run.title_label, run.repo_label, run.time_label):
         label.setText("Very long text " * 20)
         shown = label.display_text()
@@ -3201,6 +3211,425 @@ def test_orphaned_badge(env: dict[str, str], context: AppContext, qtbot: QtBot) 
     screen = screen_for(context, qtbot)
     row = screen.live_rows[LIVE_A]
     assert (row.badge.text(), row.badge.tone()) == ("Orphaned", "warning")
+
+
+@pytest.fixture
+def orphan_driver(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Supply a driver and a confirmed missing session in the isolated app."""
+    driver = Mock()
+    driver.close_activity.return_value = None
+    monkeypatch.setattr(engines, "load_driver", lambda _name, _env: driver)
+    monkeypatch.setattr(tmux, "exists", lambda _name, *, env, strict: False)
+    return driver
+
+
+def _orphan_preview(
+    screen: OverviewScreen, qtbot: QtBot, run_id: str
+) -> overview._OverviewDialog:
+    action = screen.live_rows[run_id].move_to_finished
+    assert action is not None and action.isVisible()
+    qtbot.mouseClick(action, Qt.MouseButton.LeftButton)
+    return _orphan_dialog(screen, qtbot)
+
+
+def _orphan_dialog(screen: OverviewScreen, qtbot: QtBot) -> overview._OverviewDialog:
+    qtbot.waitUntil(lambda: screen._orphan_dialog is not None, timeout=5000)
+    dialog = screen._orphan_dialog
+    assert dialog is not None and dialog.isVisible()
+    return dialog
+
+
+def _orphan_confirm(dialog: overview._OverviewDialog, qtbot: QtBot, text: str) -> None:
+    action = next(
+        button for button in dialog.buttons.buttons() if button.text() == text
+    )
+    qtbot.mouseClick(action, Qt.MouseButton.LeftButton)
+
+
+@pytest.mark.parametrize("seconds", [0, None])
+def test_acknowledge_orphan_from_overview_with_parent_outside_finished_limit(
+    env: dict[str, str],
+    context: AppContext,
+    qtbot: QtBot,
+    tmp_path: Path,
+    orphan_driver: Mock,
+    seconds: int | None,
+) -> None:
+    git_env = {
+        **env,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    repo = make_repo(tmp_path, git_env)
+    worktree = tmp_path / "editing checkout"
+    branch = f"ember/codex/{LIVE_A}"
+    git(repo, "worktree", "add", "-q", "-b", branch, str(worktree), env=git_env)
+    tip = git(worktree, "rev-parse", "HEAD", env=git_env)
+    (worktree / "README.md").write_text("local tracked edit\n")
+    (worktree / "notes.txt").write_text("local untracked work\n")
+    parent = record.parent("flow", FLOW)
+    assert parent is not None
+    run = write_run(
+        make_run(
+            env,
+            LIVE_A,
+            parent={**parent, "start": parent["start"] + 1},
+            repo=str(repo),
+            worktree=str(worktree),
+            status=record.WAITING,
+            turn_state=record.COMMITTED,
+            started_at=10,
+            updated_at=25,
+            commits=(tip,),
+            last_exit=17,
+            last_reason="Recorded worker outcome",
+        )
+    )
+    history = run.folder / "turn-1.md"
+    history.write_text("Worker reply")
+    if seconds is not None:
+        record.outcome_path(run, run.turn).write_text(
+            json.dumps(
+                {
+                    "exit": 17,
+                    "state": "failed",
+                    "reason": run.last_reason,
+                    "provider_error": False,
+                    "signed_out": False,
+                    "incomplete": None,
+                    "seconds": seconds,
+                }
+            )
+        )
+    temporary = paths.ensure_run_tmp_dir(run.id, env)
+    flow = make_flow(env, status="done", ended_at=30)
+    flow["tasks"][0].update(status="merged", writer_run=run.id)
+    flow_record.save(flow, env)
+    for index in range(overview.FINISHED_LIMIT + 2):
+        write_run(
+            make_run(
+                env,
+                f"codex-20260101-120000-{index:06x}",
+                status=record.CLOSED,
+                started_at=100,
+                updated_at=300 + index,
+                ended_at=300 + index,
+            )
+        )
+    context.runs.reload()
+    with qtbot.waitSignal(context.settings_changed):
+        context.reload_settings()
+    context.flows.set_active(True)
+    qtbot.waitUntil(context.flows.loaded)
+    window = MainWindow(context, has_tray=False, quit_app=lambda: None)
+    qtbot.addWidget(window)
+    window.show()
+    screen = window.screen_widget("overview")
+    assert isinstance(screen, OverviewScreen)
+    qtbot.waitUntil(lambda: run.id in screen.live_rows)
+    icon = tray.Tray(context, lambda: None, lambda: None, lambda: None)
+    assert window.nav["overview"].count() == 1
+    assert icon.icon.toolTip() == "Ember · 1 run live"
+    open_finished(screen)
+    assert len(screen.finished_rows) == overview.FINISHED_LIMIT
+    assert FLOW not in screen.finished_rows
+
+    dialog = _orphan_preview(screen, qtbot, run.id)
+    assert dialog.windowTitle() == "Move run to Finished?"
+    text = dialog.report.text()
+    assert f"{FLOW} · Done" in text and "Session\nMissing" in text
+    assert f"1 · committed\nLast commit\n{tip}" in text
+    assert str(worktree) in text and branch in text
+    assert "local changes" in text and "turn history" in text
+    assert "removes run-temporary files" in text and "merge" not in text
+    cancel = dialog.buttons.button(QDialogButtonBox.StandardButton.Cancel)
+    assert cancel is not None and cancel.isDefault()
+    qtbot.keyClick(cancel, Qt.Key.Key_Return)
+    assert screen._orphan_dialog is None and record.load(run.id, env) == run
+    orphan_driver.close.assert_not_called()
+    _orphan_confirm(
+        _orphan_preview(screen, qtbot, run.id), qtbot, "Acknowledge and close"
+    )
+    qtbot.waitUntil(lambda: run.id in screen.finished_rows, timeout=5000)
+
+    saved = record.load(run.id, env)
+    assert saved.status == record.CLOSED and saved.acknowledged_at is not None
+    assert saved.acknowledgement_reason == "The parent flow is done."
+    assert not screen.live_rows and context.runs.live() == []
+    assert window.nav["overview"].count() is None
+    assert icon.icon.toolTip() == "Ember · No runs live"
+    assert list(screen.finished_rows)[0] == run.id
+    assert len(screen.finished_rows) == overview.FINISHED_LIMIT
+    assert FLOW not in screen.finished_rows
+    row = screen.finished_rows[run.id]
+    assert (row.badge.text(), row.badge.tone()) == ("Closed · acknowledged", "neutral")
+    timing = "0 s" if seconds is not None else "Unknown"
+    assert row.time_label.text() == timing
+    assert row.time_label.toolTip() == f"Last turn duration · {timing}"
+    row.expand_button.click()
+    details = detail_rows(row)
+    assert details["Last turn duration"] == timing and "Ended" not in details
+    if seconds is None:
+        assert details["Last command reason"] == run.last_reason
+        assert details["Last command exit"] == "17"
+        assert details["Last turn state"] == "Unknown"
+    else:
+        assert details["Last turn reason"] == run.last_reason
+        assert (
+            details["Last turn exit"] == "17" and details["Last turn state"] == "Failed"
+        )
+    assert details["Acknowledged"] == overview.when(saved.acknowledged_at)
+    assert FLOW in details["Parent"]
+    parent_item = context.flows.flows()[0]
+    _, _, children = overview.sections([saved], [parent_item])
+    assert children[FLOW] == []
+    assert not temporary.exists() and history.read_text() == "Worker reply"
+    assert (worktree / "README.md").read_text() == "local tracked edit\n"
+    assert (worktree / "notes.txt").read_text() == "local untracked work\n"
+    assert git(repo, "rev-parse", branch, env=git_env) == tip
+    screen.status_filter.setCurrentText("Closed · acknowledged")
+    assert list(screen.finished_rows) == [run.id]
+    screen.status_filter.setCurrentText("Done")
+    assert run.id not in screen.finished_rows
+
+    icon.menu.deleteLater()
+    window.hide()
+    qtbot.waitUntil(lambda: context.tasks.pending() == 0)
+    shutil.rmtree(flow_record.folder(FLOW, env))
+    restarted = AppContext(env)
+    restarted.runs.reload()
+    qtbot.waitUntil(restarted.runs.loaded)
+    fresh = screen_for(restarted, qtbot)
+    assert not fresh.live_rows and list(fresh.finished_rows)[0] == run.id
+    latest = fresh.finished_rows[run.id]
+    latest.expand_button.click()
+    assert detail_rows(latest)["Parent"] == f"Flow · {FLOW}"
+    assert latest.time_label.text() == timing and latest.item == saved
+    restarted.runs.stop()
+    restarted.flows.set_active(False)
+
+
+def test_acknowledged_overview_displays_completed_turn_after_failed_send(
+    tmp_path: Path, qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = make_env(tmp_path)
+    repo = make_repo(tmp_path, env)
+    driver = StubDriver("claude", script_path(env))
+    commands = Core(env, load_driver=lambda _name: driver, poll_seconds=0.02)
+    prior = tmp_path / "prior.md"
+    prior.write_text("First turn\n@write result.txt saved\n")
+    next_turn = tmp_path / "next.md"
+    next_turn.write_text("Second turn\n")
+    parent = record.parent("gapcheck")
+    assert parent is not None
+    app = AppContext(env)
+    try:
+        assert (
+            commands.start(
+                StartOptions(
+                    dir=str(repo),
+                    engine="claude",
+                    task_file=str(prior),
+                    window=False,
+                    parent={**parent, "start": parent["start"] + 1},
+                )
+            )
+            == exits.OK
+        )
+        assert commands.last_run_id is not None
+        run_id = commands.last_run_id
+        send = Mock(side_effect=engines.DriverError("second turn paste failed"))
+        monkeypatch.setattr(driver, "send", send)
+        assert commands.execute(lambda: commands.send(run_id, str(next_turn))) == (
+            exits.ENGINE_FAILED
+        )
+        refreshed = record.load(run_id, env)
+        assert refreshed.turn == 1 and refreshed.turn_state == record.COMMITTED
+        assert refreshed.last_exit == exits.ENGINE_FAILED
+        assert record.load_outcome(refreshed, 1)["exit"] == 0
+        tmux.kill(run_id, env=env)
+        monkeypatch.setattr(engines, "load_driver", lambda _name, _env: driver)
+        app.runs.reload()
+        qtbot.waitUntil(app.runs.loaded)
+        screen = screen_for(app, qtbot)
+        _orphan_confirm(
+            _orphan_preview(screen, qtbot, run_id), qtbot, "Acknowledge and close"
+        )
+        qtbot.waitUntil(lambda: run_id in screen.finished_rows)
+        with qtbot.waitSignal(app.runs.reloaded):
+            app.runs.reload()
+        row = screen.finished_rows[run_id]
+        row.expand_button.click()
+        details = detail_rows(row)
+        assert details["Last turn state"] == "Done"
+        assert details["Last turn exit"] == "0"
+        assert details["Last turn reason"] == "None"
+        assert details["Last turn duration"] != "Unknown"
+        assert "Last command reason" not in details
+        assert record.load(run_id, env).last_exit == exits.ENGINE_FAILED
+    finally:
+        app.runs.stop()
+        app.flows.set_active(False)
+        kill_sessions(tmp_path)
+
+
+def test_acknowledge_orphan_refuses_when_parent_returns_after_confirmation(
+    env: dict[str, str], context: AppContext, qtbot: QtBot, orphan_driver: Mock
+) -> None:
+    flow = make_flow(env, status="done")
+    flow["tasks"][0]["writer_run"] = LIVE_A
+    flow_record.save(flow, env)
+    parent = record.parent("flow", FLOW)
+    assert parent is not None
+    run = write_run(
+        make_run(
+            env,
+            LIVE_A,
+            parent={**parent, "start": parent["start"] + 1},
+            status=record.WAITING,
+            turn_state=record.COMMITTED,
+        )
+    )
+    temporary = paths.ensure_run_tmp_dir(run.id, env)
+    context.runs.reload()
+    qtbot.waitUntil(lambda: bool(context.runs.live()))
+    screen = screen_for(context, qtbot)
+    dialog = _orphan_preview(screen, qtbot, run.id)
+    flow["status"] = "stopped"
+    flow["tasks"][0]["status"] = "stopped"
+    flow_record.save(flow, env)
+    _orphan_confirm(dialog, qtbot, "Acknowledge and close")
+    refused = _orphan_dialog(screen, qtbot)
+    assert "waiting for the lead's answer" in refused.report.text()
+    assert context.runs.live() == [run]
+    qtbot.waitUntil(lambda: FLOW in screen.live_rows)
+    assert run.id not in screen.finished_rows
+    assert record.load(run.id, env) == run and temporary.exists()
+    orphan_driver.close.assert_not_called()
+    refused.accept()
+
+
+def test_uncollected_orphan_shows_recovery_and_fits_narrow_overview(
+    env: dict[str, str], context: AppContext, qtbot: QtBot, orphan_driver: Mock
+) -> None:
+    from .test_common import assert_screen_fits  # pyrefly: ignore[missing-import]
+
+    parent = record.parent("gapcheck")
+    assert parent is not None
+    run = write_run(
+        make_run(
+            env,
+            parent={**parent, "start": parent["start"] + 1},
+            status=record.WAITING,
+            turn_state=record.COLLECTED,
+        )
+    )
+    context.runs.reload()
+    qtbot.waitUntil(lambda: len(context.runs.live()) == 1)
+    screen = screen_for(context, qtbot)
+    screen.resize(576, 640)
+    qtbot.waitUntil(lambda: assert_screen_fits(screen))
+    row = screen.live_rows[run.id]
+    action = row.move_to_finished
+    assert action is not None
+    assert action.accessibleName() == f"Move run {run.id} to Finished"
+    row.open_button.setFocus()
+    qtbot.keyClick(row.open_button, Qt.Key.Key_Tab)
+    assert action.hasFocus()
+    qtbot.keyClick(action, Qt.Key.Key_Space)
+    dialog = _orphan_dialog(screen, qtbot)
+    assert dialog.width() <= screen.width()
+    assert dialog.area.horizontalScrollBar().maximum() == 0
+    assert "Session\nMissing" in dialog.report.text()
+    assert f"emb run --recover {run.id}" in dialog.report.text()
+    assert [button.text() for button in dialog.buttons.buttons()] == ["OK"]
+    assert record.load(run.id, env) == run
+    orphan_driver.close.assert_not_called()
+    dialog.accept()
+
+
+@pytest.mark.parametrize(
+    ("file_failure", "shutdown_failure"),
+    [(True, None), (True, "scope"), (False, "scope"), (False, "processes")],
+)
+def test_orphan_warnings_offer_only_file_cleanup_retry(
+    env: dict[str, str],
+    context: AppContext,
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    orphan_driver: Mock,
+    file_failure: bool,
+    shutdown_failure: str | None,
+) -> None:
+    parent = record.parent("gapcheck")
+    assert parent is not None
+    run = write_run(
+        make_run(
+            env,
+            parent={**parent, "start": parent["start"] + 1},
+            status=record.WAITING,
+            turn_state=record.COMMITTED,
+            scoped=shutdown_failure is not None,
+        )
+    )
+    temporary = paths.ensure_run_tmp_dir(run.id, env)
+    context.runs.reload()
+    qtbot.waitUntil(lambda: len(context.runs.live()) == 1)
+    screen = screen_for(context, qtbot)
+
+    remove = Mock(side_effect=PermissionError("test permission error"))
+    stop_scope = Mock(
+        side_effect=scopes.ScopeError("user bus unavailable")
+        if shutdown_failure == "scope"
+        else None,
+        return_value=[123, 456] if shutdown_failure == "processes" else [],
+    )
+    monkeypatch.setattr(scopes, "end", stop_scope)
+
+    with monkeypatch.context() as patch:
+        if file_failure:
+            patch.setattr(paths, "remove_run_tmp_dir", remove)
+        _orphan_confirm(
+            _orphan_preview(screen, qtbot, run.id), qtbot, "Acknowledge and close"
+        )
+        warning = _orphan_dialog(screen, qtbot)
+        assert warning.windowTitle() == "Run moved to Finished"
+        if file_failure:
+            assert str(temporary) in warning.report.text() and temporary.exists()
+            assert "test permission error" in warning.report.text()
+        qtbot.waitUntil(lambda: run.id in screen.finished_rows)
+    saved = record.load(run.id, env)
+    assert saved.acknowledged_at is not None and saved.status == record.CLOSED
+    if file_failure:
+        _orphan_confirm(warning, qtbot, "Retry file cleanup")
+    if shutdown_failure:
+        warning = _orphan_dialog(screen, qtbot)
+        assert [button.text() for button in warning.buttons.buttons()] == ["OK"]
+        if shutdown_failure == "scope":
+            assert "user bus unavailable" in warning.report.text()
+            assert (
+                f"systemctl --user kill {scopes.unit(run.id)}" in warning.report.text()
+            )
+        else:
+            assert (
+                "processes still running after SIGKILL: 123, 456"
+                in warning.report.text()
+            )
+            assert "Inspect the listed processes" in warning.report.text()
+        stop_scope.assert_called_once()
+        warning.accept()
+        row = screen.finished_rows[run.id]
+        row.expand_button.click()
+        assert detail_rows(row)["Process shutdown at close"] == "\n\n".join(
+            saved.shutdown_warnings
+        )
+    else:
+        qtbot.waitUntil(lambda: not screen._orphan_busy)
+    assert not temporary.exists() and record.load(run.id, env) == saved
+    orphan_driver.close.assert_called_once()
 
 
 def test_flow_wait_badge(

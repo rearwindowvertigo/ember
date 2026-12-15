@@ -41,6 +41,12 @@ def _key(run: Run) -> _Key:
     return (run.status, run.turn, run.turn_state, run.updated_at)
 
 
+def finished_key(run: Run) -> tuple[float, float, str]:
+    """Order a finished run by acknowledgement or its recorded end."""
+    end = run.acknowledged_at if run.acknowledged_at is not None else run.ended_at
+    return run.updated_at if end is None else end, run.updated_at, run.id
+
+
 def _read(env: Mapping[str, str]) -> _ReadResult:
     """Read temporary volume capacity even when reading the run records fails."""
     volume = paths.run_tmp_volume()
@@ -160,18 +166,10 @@ class RunsModel(QObject):
     def finished(self) -> list[Run]:
         """Return the last twenty closed or failed runs, newest first.
 
-        Runs are ordered by `ended_at`, `updated_at` and id; a run without
-        `ended_at` counts its `updated_at`.
+        Acknowledged runs use their acknowledgement time for recency.
         """
         done = [run for run in self._runs if run.status in DONE]
-        done.sort(
-            key=lambda run: (
-                run.updated_at if run.ended_at is None else run.ended_at,
-                run.updated_at,
-                run.id,
-            ),
-            reverse=True,
-        )
+        done.sort(key=finished_key, reverse=True)
         return done[:FINISHED_LIMIT]
 
     def unreadable(self) -> int:

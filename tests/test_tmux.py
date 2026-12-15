@@ -168,6 +168,35 @@ def test_exists(env: dict[str, str]) -> None:
     assert _commands(env) == [["has-session", "-t", "=s"]] * 2
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "can't find session: =s",
+        "no server running on /x/tmux.sock",
+        "error connecting to /x/tmux.sock (No such file or directory)",
+    ],
+)
+def test_exists_strict_can_confirm_absence(env: dict[str, str], message: str) -> None:
+    _reply(env, "has-session", code=1, err=message + "\n")
+    assert tmux.exists("s", env=env, strict=True) is False
+
+
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("error connecting to /x/tmux.sock (Permission denied)", "Permission denied"),
+        ("", "exit 1"),
+    ],
+)
+def test_exists_strict_preserves_probe_failure(
+    env: dict[str, str], message: str, reason: str
+) -> None:
+    _reply(env, "has-session", code=1, err=message)
+    with pytest.raises(tmux.TmuxError, match=reason):
+        tmux.exists("s", env=env, strict=True)
+    assert tmux.exists("s", env=env) is False
+
+
 def test_send_text_single_line(env: dict[str, str]) -> None:
     tmux.send_text("s", "-fix the bug", env=env)
     assert _commands(env) == [
