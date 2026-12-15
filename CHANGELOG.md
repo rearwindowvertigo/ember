@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.41.0](https://github.com/rearwindowvertigo/ember/compare/v0.40.0...v0.41.0) (2026-12-15)
+
+
+### Added
+
+* **app:** acknowledge orphaned runs from Overview ([5d58ddb](https://github.com/rearwindowvertigo/ember/commit/5d58ddb1cb2cda712fb0189c00df2659f7397e2c))
+
+
+### Fixed
+
+* **flows:** close settled writers after hand-merge reconciliation ([ee99131](https://github.com/rearwindowvertigo/ember/commit/ee991311116e5cdd9d7dd89ed2ec3c637d07ed32))
+* **runs:** scope guarded cleanup and preserve parent wait status ([822fac2](https://github.com/rearwindowvertigo/ember/commit/822fac2b9252f19fe8baa7f54866c1dec0f70584))
+
 ## [0.40.0](https://github.com/rearwindowvertigo/ember/compare/v0.39.2...v0.40.0) (2026-12-02)
 
 
