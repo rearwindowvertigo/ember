@@ -1916,6 +1916,28 @@ def test_opencode_major_upgrade_overrides_install_method(
     assert (item.method is None) == (layout == "unknown/opencode")
 
 
+def test_opencode_desktop_package_uses_bundled_cli(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read the CLI version and keep the desktop package's dpkg updater."""
+    desktop = tmp_path / "usr/bin/opencode"
+    _launcher(env, "opencode", desktop)
+    desktop.write_text("#!/bin/sh\necho 'opencode-rune 2.6.3 (stable)'\n")
+    binary = tmp_path / "usr/share/opencode/opencode-cli"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\necho 'opencode v2.6.3'\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(desktop))
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(binary))
+    _stub(env, "dpkg-query", 'echo "opencode: $2"\n')
+
+    item = _engine_read(env, _engine_spec("opencode"), version="2.6.3")
+    assert item.status == deps.CURRENT
+    assert item.installed == "2.6.3"
+    assert item.resolved_path == str(binary)
+    assert item.method is not None and item.method.kind == "dpkg"
+
+
 def test_missing_opencode_uses_v2_installer(env: dict[str, str]) -> None:
     """Offer the v2 installer without fetching releases for a missing CLI."""
     fetch = Fetcher({})
