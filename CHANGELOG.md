@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.1](https://github.com/rearwindowvertigo/ember/compare/v0.41.0...v0.41.1) (2026-12-17)
+
+
+### Fixed
+
+* **engines:** use the CLI bundled with the OpenCode desktop package ([d797cbf](https://github.com/rearwindowvertigo/ember/commit/d797cbf09cbb737127320ab3d61d123daad8a2a7))
+
 ## [0.41.0](https://github.com/rearwindowvertigo/ember/compare/v0.40.0...v0.41.0) (2026-12-15)
 
 
