@@ -76,6 +76,9 @@ checks do not see them either.
 
 _LINE_LIMIT = 200
 
+_OPENCODE_DESKTOP = "/usr/bin/opencode"
+_OPENCODE_CLI = "/usr/share/opencode/opencode-cli"
+
 
 @dataclass(frozen=True)
 class Requirement:
@@ -240,8 +243,8 @@ def _check_engine(engine: str) -> None:
 def locate(engine: str, env: Mapping[str, str] | None = None) -> str | None:
     """Find an engine's CLI.
 
-    OpenCode is also looked for at `~/.opencode/bin/opencode`, where its
-    installer puts it.
+    For OpenCode's desktop package, use its bundled CLI when available.
+    If OpenCode is absent from `PATH`, try `~/.opencode/bin/opencode`.
 
     Args:
         engine: `codex`, `opencode` or `claude`.
@@ -256,6 +259,9 @@ def locate(engine: str, env: Mapping[str, str] | None = None) -> str | None:
     _check_engine(engine)
     env = _env(env)
     found = shutil.which(engine, path=env.get("PATH", os.defpath))
+    if engine == "opencode" and found and os.path.realpath(found) == _OPENCODE_DESKTOP:
+        # The Rune desktop launcher also accepts --version but is not the CLI.
+        found = shutil.which(_OPENCODE_CLI) or found
     if found is None and engine == "opencode":
         candidate = paths.home_dir(env) / ".opencode" / "bin" / "opencode"
         if candidate.is_file() and os.access(candidate, os.X_OK):

@@ -309,6 +309,33 @@ def test_opencode_failed_version_uses_legacy_auth(env: dict[str, str]) -> None:
     assert result.reason == "opencode --version exited 2: broken"
 
 
+def test_opencode_desktop_cli_selection(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only substitute the bundled CLI for its own desktop launcher."""
+    desktop = _stub(_bin(env), "opencode", "echo 'opencode-rune 2.6.3 (stable)'")
+    cli = _stub(
+        tmp_path / "share/opencode",
+        "opencode-cli",
+        'case "$*" in\n'
+        "--version) echo 'opencode v2.6.3';;\n"
+        "'auth list --standalone') echo 'No authenticated integrations';;\n"
+        "*) exit 1;;\nesac\n",
+    )
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(desktop))
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(cli))
+    result = status.check("opencode", env)
+    assert result.state == status.NOT_SIGNED_IN
+    assert result.binary == str(cli)
+    assert result.requirements[1].fix == f"{cli} auth login"
+
+    custom = _stub(tmp_path / "custom", "opencode", OPENCODE_OK)
+    override = {**env, "PATH": f"{custom.parent}:{env['PATH']}"}
+    assert status.locate("opencode", override) == str(custom)
+    cli.chmod(0o644)
+    assert status.locate("opencode", env) == str(desktop)
+
+
 def test_opencode_found_in_its_install_folder(env: dict[str, str]) -> None:
     folder = Path(env["HOME"]) / ".opencode" / "bin"
     binary = _stub(

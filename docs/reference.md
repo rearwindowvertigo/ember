@@ -445,7 +445,7 @@ Each check is a local command with a 10-second timeout:
 | Engine | CLI | Sign-in check | Signed in when |
 |---|---|---|---|
 | `codex` | `codex` on `PATH` | `codex login status` | it exits 0 and names ChatGPT |
-| `opencode` | `opencode` on `PATH`, else `~/.opencode/bin/opencode` | `opencode auth list` (`--standalone` with OpenCode 2) | it exits 0 and lists at least one connected integration |
+| `opencode` | `opencode` on `PATH` (the bundled CLI for the desktop package), else `~/.opencode/bin/opencode` | `opencode auth list` (`--standalone` with OpenCode 2) | it exits 0 and lists at least one connected integration |
 | `claude` | `claude` on `PATH` | `claude auth status --json` | it prints `"loggedIn": true` |
 
 Each CLI is also run with `--version`. `claude` runs without the variables
@@ -4797,9 +4797,12 @@ including `--refresh`, and excluded from newest-read summaries.
 
 For Codex, OpenCode and Claude Code, Ember finds the launcher on `PATH`, or
 at an engine's known location outside `PATH` (`~/.opencode/bin/opencode` for
-OpenCode), and follows its symlinks. It matches this resolved path against
-`[[components.methods]]` in order. The first matching path supplies the
-update command. The dpkg method is tried after all path methods.
+OpenCode), and follows its symlinks. When `opencode` resolves to
+`/usr/bin/opencode` and `/usr/share/opencode/opencode-cli` is executable,
+Ember uses that bundled CLI for checks, updates and runs.
+Ember matches the resolved CLI path against `[[components.methods]]` in
+order. The first matching path supplies the update command. The dpkg
+method is tried after all path methods.
 
 For a regular script of at most 64 KiB whose first line starts with `#!`,
 Ember reads the first quoted `$basedir/<relative path>` containing
