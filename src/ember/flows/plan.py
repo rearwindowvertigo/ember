@@ -558,7 +558,7 @@ def check_worker(
             f"{engine} is switched off",
             exits.line(64, "engine_off", engine=engine) or "",
         )
-    held = status.cached(env)
+    held = status.preflight_cache(engine, env)
     if held is None:
         held = status.read(env)
     item = held[engine]

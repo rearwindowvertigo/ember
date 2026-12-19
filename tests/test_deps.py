@@ -19,7 +19,9 @@ HOUR = 3600.0
 
 
 @pytest.fixture
-def env(tmp_path: Path) -> dict[str, str]:
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(tmp_path / "desktop/opencode"))
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(tmp_path / "desktop/opencode-cli"))
     home = tmp_path / "home"
     home.mkdir()
     bin_dir = tmp_path / "bin"
@@ -1916,26 +1918,352 @@ def test_opencode_major_upgrade_overrides_install_method(
     assert (item.method is None) == (layout == "unknown/opencode")
 
 
-def test_opencode_desktop_package_uses_bundled_cli(
-    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Read the CLI version and keep the desktop package's dpkg updater."""
-    desktop = tmp_path / "usr/bin/opencode"
-    _launcher(env, "opencode", desktop)
-    desktop.write_text("#!/bin/sh\necho 'opencode-rune 2.6.3 (stable)'\n")
-    binary = tmp_path / "usr/share/opencode/opencode-cli"
-    binary.parent.mkdir(parents=True)
+@pytest.fixture
+def desktop_package(env: dict[str, str]) -> tuple[Path, Path]:
+    desktop, binary = status.opencode_paths()
+    desktop.parent.mkdir()
+    desktop.write_text('#!/bin/sh\necho ran > "$HOME/gui-ran"\n')
+    desktop.chmod(0o755)
     binary.write_text("#!/bin/sh\necho 'opencode v2.6.3'\n")
     binary.chmod(0o755)
-    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(desktop))
-    monkeypatch.setattr(status, "_OPENCODE_CLI", str(binary))
-    _stub(env, "dpkg-query", 'echo "opencode: $2"\n')
+    _stub(
+        env,
+        "dpkg-query",
+        f"""
+case "$1" in
+-W) [ "$3" = opencode ] || exit 1
+    printf '%b' "${{RECORD:-installed\\t2.6.3\\tamd64}}";;
+-S) case "$2" in
+    "{desktop}") echo "opencode: $2";;
+    "{binary}") echo "${{OWNER:-opencode:amd64}}: $2";;
+    *) exit 1;;
+    esac;;
+*) exit 1;;
+esac
+""",
+    )
+    return desktop, binary
 
-    item = _engine_read(env, _engine_spec("opencode"), version="2.6.3")
-    assert item.status == deps.CURRENT
+
+def _opencode_report(
+    env: dict[str, str], *, cached: bool = False, newest: str = "2.7.0"
+) -> deps.DepsReport:
+    fetch = Fetcher({OPENCODE_RELEASES_URL: json.dumps([{"tag_name": newest}])})
+    report = deps.read(
+        env,
+        components=(_engine_spec("opencode"),),
+        fetch=fetch,
+        now=NOW,
+        installed=not cached,
+        newest="never" if cached else "always",
+    )
+    assert len(fetch.calls) == (0 if cached else 1)
+    assert not (Path(env["HOME"]) / "gui-ran").exists()
+    return report
+
+
+def _no_command(*args: object, **kwargs: object) -> None:
+    pytest.fail("cached OpenCode read ran a command")
+
+
+@pytest.mark.parametrize("entry", ["desktop", "alias", "outside"])
+@pytest.mark.parametrize("newest", ["2.6.3", "2.7.0"])
+def test_opencode_desktop_package(
+    env: dict[str, str],
+    desktop_package: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    newest: str,
+) -> None:
+    desktop, binary = desktop_package
+    if entry == "desktop":
+        env["PATH"] = f"{desktop.parent}:{env['PATH']}"
+    elif entry == "outside":
+        (Path(env["PATH"]) / "dpkg-query").rename(desktop.with_name("dpkg-query"))
+        env["PATH"] = ""
+    elif entry == "alias":
+        folder = Path(env["HOME"]) / ".local/bin"
+        folder.mkdir(parents=True)
+        (folder / "opencode").symlink_to(binary)
+        env["PATH"] = f"{folder}:{env['PATH']}"
+    report = _opencode_report(env, newest=newest)
+    item = _one(report)
+    assert item.id == "opencode" and "Desktop + CLI" in item.label
+    assert item.status == (deps.CURRENT if newest == "2.6.3" else deps.UPDATE_AVAILABLE)
+    assert report.counts() == int(newest != "2.6.3")
     assert item.installed == "2.6.3"
-    assert item.resolved_path == str(binary)
-    assert item.method is not None and item.method.kind == "dpkg"
+    assert item.to_json()["active_cli"] is (entry != "outside")
+    assert item.resolved_path == (None if entry == "outside" else str(binary))
+    assert item.method is item.command is item.command_kind is None
+    assert ".deb from https://opencode.ai/download" in "\n".join(cli._deps_lines(item))
+    monkeypatch.setattr(deps, "run_command", _no_command)
+    assert _opencode_report(env, cached=True) == report
+
+
+@pytest.mark.parametrize("damage", ["missing", "permission", "gui", "invalid"])
+def test_opencode_desktop_repair(
+    env: dict[str, str],
+    desktop_package: tuple[Path, Path],
+    damage: str,
+) -> None:
+    desktop, binary = desktop_package
+    (Path(env["PATH"]) / "opencode").symlink_to(desktop)
+    if damage == "permission":
+        binary.chmod(0o644)
+    elif damage == "invalid":
+        binary.write_text("#!/bin/sh\nexit 2\n")
+    else:
+        binary.unlink()
+        if damage == "gui":
+            binary.symlink_to(desktop)
+    report = _opencode_report(env)
+    item = _one(report)
+    assert item.status == deps.CHECK_FAILED and item.installed == "2.6.3"
+    assert item.command is item.command_kind is item.method is None
+    assert "Repair" in "\n".join(cli._deps_lines(item))
+    assert _opencode_report(env, cached=True) == report
+
+
+def test_opencode_independent_and_desktop(
+    env: dict[str, str],
+    desktop_package: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    desktop, binary = desktop_package
+    target = tmp_path / "lib/node_modules/opencode-ai/bin/opencode"
+    launcher = _launcher(env, "opencode", target)
+    env["PATH"] += f":{desktop.parent}"
+    report = _opencode_report(env, newest="2.6.3")
+    active, bundle = report.components
+    assert active.id == "opencode" and active.active_cli
+    assert active.command == f"npm install -g --prefix {tmp_path} opencode-ai@latest"
+    assert active.installed == "2.0.0"
+    assert bundle.id == "opencode-desktop" and bundle.active_cli is False
+    assert bundle.installed == "2.6.3" and bundle.status == deps.CURRENT
+    assert bundle.command is bundle.command_kind is bundle.method is None
+    assert report.counts() == 1 and report.newest_read_complete()
+    assert report.newest_read_at == {active.id: NOW, bundle.id: NOW}
+    monkeypatch.setattr(deps, "run_command", _no_command)
+    assert _opencode_report(env, cached=True) == report
+    launcher.unlink()
+    launcher.symlink_to(binary)
+    selected = _one(_opencode_report(env, cached=True))
+    assert selected.status == deps.CURRENT and selected.command is None
+    assert selected.installed == "2.6.3" and selected.active_cli
+    assert selected.id == "opencode" and selected.resolved_path == str(binary)
+
+
+@pytest.mark.parametrize("change", ["old", "incomplete", "version", "path", "replaced"])
+def test_opencode_cached_identity_required(
+    env: dict[str, str],
+    tmp_path: Path,
+    change: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "independent"
+    _launcher(env, "opencode", target)
+    assert _one(_opencode_report(env)).command
+    path = deps.cache_path(env)
+    data = json.loads(path.read_text())
+    installed = data["components"]["opencode"]["installed"]
+    if change == "old":
+        del installed["identity"]
+    elif change == "incomplete":
+        del installed["identity"]["files"]["target"]
+    elif change == "version":
+        installed["version"] = "1.0.0"
+    elif change == "path":
+        (tmp_path / "opencode").symlink_to(target)
+        env["PATH"] = str(tmp_path)
+    else:
+        target.write_text("#!/bin/sh\necho 1.0.0\n")
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr(deps, "run_command", _no_command)
+    item = _one(_opencode_report(env, cached=True))
+    assert item.status == deps.CHECK_FAILED
+    assert item.command is item.command_kind is item.method is None
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("RECORD", "installed\t2.6.3\tarm64"),
+        ("RECORD", "config-files\t2.6.3\tamd64"),
+        ("RECORD", "installed\t1.9.0\tamd64"),
+        ("OWNER", "other"),
+        ("OWNER", "opencode, other"),
+    ],
+)
+def test_opencode_unverified_package(
+    env: dict[str, str],
+    desktop_package: tuple[Path, Path],
+    key: str,
+    value: str,
+) -> None:
+    desktop, _ = desktop_package
+    env[key] = value
+    _stub(env, "opencode", "echo 1.19.5\n")
+    independent = _one(_opencode_report(env))
+    assert (independent.command or "").endswith(" upgrade --major")
+    env["PATH"] = f"{desktop.parent}:{env['PATH']}"
+    unknown = _one(_opencode_report(env))
+    assert unknown.status == deps.CHECK_FAILED
+    assert unknown.command is unknown.command_kind is None
+    assert "Desktop" not in unknown.label
+
+
+def test_opencode_launcher_changes_during_refresh(
+    env: dict[str, str],
+    desktop_package: tuple[Path, Path],
+) -> None:
+    """A refresh cannot publish a launcher command after a symlink switch."""
+    desktop, _ = desktop_package
+    _stub(env, "opencode", "echo 1.19.5\n")
+    launcher = Path(env["PATH"]) / "opencode"
+
+    def fetch(url: str, timeout: float) -> str:
+        launcher.unlink()
+        launcher.symlink_to(desktop)
+        return '[{"tag_name": "2.7.0"}]'
+
+    item = _one(deps.read(env, components=(_engine_spec("opencode"),), fetch=fetch))
+    assert item.status == deps.CHECK_FAILED and item.command is None
+    assert _one(_opencode_report(env, cached=True)).command is None
+
+
+def test_opencode_cached_display_without_identity(
+    env: dict[str, str],
+    desktop_package: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty cache and a new PATH both require a fresh check."""
+    desktop, _ = desktop_package
+    env["PATH"] += f":{desktop.parent}"
+    spec = _engine_spec("opencode")
+    with monkeypatch.context() as patch:
+        patch.setattr(deps, "run_command", _no_command)
+        item = _one(
+            deps.read(env, components=(spec,), installed=False, fetch=Fetcher({}))
+        )
+        assert item.status == deps.CHECK_FAILED and item.command is None
+    _opencode_report(env)
+    env["PATH"] = env["PATH"].split(":")[0]
+    _stub(env, "opencode", "echo 1.19.5\n")
+    monkeypatch.setattr(deps, "run_command", _no_command)
+    report = _opencode_report(env, cached=True)
+    item, package = report.components
+    assert item.status == deps.CHECK_FAILED and item.command is item.installed is None
+    assert item.active_cli and item.id == "opencode"
+    assert package.id == "opencode-desktop" and package.installed == "2.6.3"
+    assert package.command is None and "https://opencode.ai/download" in (
+        package.note or ""
+    )
+    assert report.counts() == 1
+
+
+@pytest.mark.parametrize("change", ["gui", "cli", "incomplete"])
+def test_cached_desktop_requires_unchanged_package(
+    env: dict[str, str],
+    desktop_package: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    desktop, binary = desktop_package
+    launcher = Path(env["PATH"]) / "opencode"
+    launcher.symlink_to(binary)
+    assert _opencode_report(env).counts() == 1
+    monkeypatch.setattr(deps, "run_command", _no_command)
+    launcher.unlink()
+    _stub(env, "opencode", "echo 1.2.3")
+    active, bundle = _opencode_report(env, cached=True).components
+    assert active.command is active.installed is None
+    assert bundle.status == deps.UPDATE_AVAILABLE and bundle.command is None
+    if change == "incomplete":
+        path = deps.cache_path(env)
+        data = json.loads(path.read_text())
+        del data["components"]["opencode"]["installed"]["identity"]["files"]["gui"]
+        path.write_text(json.dumps(data))
+    else:
+        (desktop if change == "gui" else binary).write_text("changed")
+    stale = _one(_opencode_report(env, cached=True))
+    assert stale.status == deps.CHECK_FAILED and stale.command is None
+
+
+@pytest.mark.parametrize(
+    "owner", ["opencode-cli:amd64", "opencode", "unknown", "opencode-cli, other"]
+)
+def test_system_opencode_requires_distinct_cli_ownership(
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str,
+) -> None:
+    desktop, _ = status.opencode_paths()
+    desktop.parent.mkdir()
+    marker = Path(env["HOME"]) / "probed"
+    desktop.write_text(f'#!/bin/sh\necho ran > "{marker}"\necho "opencode v2.5.1"\n')
+    desktop.chmod(0o755)
+    _stub(env, "dpkg-query", f'[ "$1" = -S ] || exit 1\necho "{owner}: $2"\n')
+    env["PATH"] = f"{desktop.parent}:{env['PATH']}"
+    located = status.locate("opencode", env)
+    item = _one(_opencode_report(env))
+    if owner == "opencode-cli:amd64":
+        assert located == str(desktop) and marker.exists()
+        assert item.installed == "2.5.1" and item.active_cli
+        assert item.command == f"sudo apt install --only-upgrade {owner}"
+    else:
+        assert located is None and not marker.exists()
+        assert item.status == deps.CHECK_FAILED and item.command is None
+    monkeypatch.setattr(deps, "run_command", _no_command)
+    monkeypatch.setattr(status, "run_probe", _no_command)
+    assert _one(_opencode_report(env, cached=True)) == item
+
+
+@pytest.mark.parametrize("trace", ["none", "vendor-link", "non-executable"])
+def test_opencode_clean_empty_cache(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, trace: str
+) -> None:
+    """An unrelated stale launcher supplies no evidence of Desktop."""
+    launcher = Path(env["PATH"]) / "opencode"
+    if trace == "vendor-link":
+        launcher.symlink_to(Path(env["HOME"]) / ".opencode/bin/opencode")
+    elif trace == "non-executable":
+        launcher.touch()
+    with monkeypatch.context() as patch:
+        patch.setattr(deps, "run_command", _no_command)
+        cached = _opencode_report(env, cached=True)
+    live = deps.read(env, components=(_engine_spec("opencode"),), fetch=Fetcher({}))
+    assert _one(cached) == _one(live)
+    assert _one(cached).command_kind == "install"
+    assert cached.counts() == live.counts() == 1
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_opencode_dangling_desktop_link_blocks_installer(
+    env: dict[str, str],
+    index: int,
+) -> None:
+    """A dangling alias to either package path still indicates Desktop."""
+    (Path(env["PATH"]) / "opencode").symlink_to(status.opencode_paths()[index])
+    for cached in (True, False, True):
+        item = _one(_opencode_report(env, cached=cached))
+        assert item.status == deps.CHECK_FAILED
+        assert item.command is None
+
+
+def test_opencode_cache_does_not_offer_install_after_removal(
+    env: dict[str, str],
+    desktop_package: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A changed package needs a live check even if both files disappeared."""
+    desktop, binary = desktop_package
+    _opencode_report(env)
+    desktop.unlink()
+    binary.unlink()
+    monkeypatch.setattr(deps, "run_command", _no_command)
+    stale = _one(_opencode_report(env, cached=True))
+    assert stale.status == deps.CHECK_FAILED and stale.command is None
 
 
 def test_missing_opencode_uses_v2_installer(env: dict[str, str]) -> None:

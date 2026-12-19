@@ -791,7 +791,7 @@ class Core:
         return reply
 
     def _check_connected(self, engine: str, *, cache: bool = True) -> None:
-        held = status.cached(self.env)
+        held = status.preflight_cache(engine, self.env)
         if held is None and cache:
             held = status.read(self.env)
         item = status.check(engine, self.env) if held is None else held[engine]

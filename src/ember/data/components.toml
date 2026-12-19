@@ -35,6 +35,8 @@ update = "brew upgrade {formula}"
 kind = "dpkg"
 update = "sudo apt install --only-upgrade {package}"
 
+# These methods and the major override apply to independent CLIs.
+# The Desktop package shares the release source and has manual .deb guidance.
 [[components]]
 id = "opencode"
 label = "OpenCode"

@@ -709,6 +709,35 @@ def test_check_worker_failure(
     assert line in caught.value.line
 
 
+def test_opencode_worker_rechecks_changed_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flow preflight checks the current target before accepting a connection."""
+    env = {"HOME": str(tmp_path), "PATH": str(tmp_path)}
+    cli = tmp_path / "opencode-cli"
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(tmp_path / "desktop"))
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(cli))
+    standalone = tmp_path / "standalone"
+    standalone.write_text(
+        '#!/bin/sh\ncase "$1" in --version) echo 1.0.0;;\n'
+        'auth) echo "OpenRouter api";; esac\n'
+    )
+    standalone.chmod(0o755)
+    alias = tmp_path / "opencode"
+    alias.symlink_to(standalone)
+    assert status.read(env)["opencode"].connected
+    alias.unlink()
+    alias.symlink_to(cli)
+    with pytest.raises(plan.WorkerError, match="https://opencode.ai/download"):
+        plan.check_worker(
+            plan.Worker("opencode", "provider/model", None, "plan"),
+            {"answers": {"engine.opencode": {"value": "on"}}},
+            env,
+            lambda _: pytest.fail("loaded a driver for a broken installation"),
+        )
+
+
 def test_status_read_fallback(
     env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

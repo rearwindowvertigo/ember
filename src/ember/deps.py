@@ -10,6 +10,9 @@ deadline of `TIMEOUT` seconds, in its own process group, which is killed whole
 at the deadline. Every network read has a timeout of `TIMEOUT` seconds. A
 component read that fails gives `check failed` with a reason, never an exception.
 
+OpenCode's installed read covers the selected CLI and any Desktop package.
+They share a newest version and have separate rows when the CLI is independent.
+
 The last reads are cached in `dependencies.json` in Ember's cache folder.
 Newest versions are read again when their cached read is `MAX_AGE` seconds old
 or older, or when asked.
@@ -220,6 +223,22 @@ class Component:
     link_state: str | None = None
     """The skill link state, in place of a version."""
 
+    active_cli: bool | None = None
+    """Whether this OpenCode installation supplies the selected CLI."""
+
+    opencode_selection: _OpenCodeSelection | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
+    """The files checked when offering this OpenCode command, for dispatch."""
+
+    @property
+    def show_path(self) -> bool:
+        """Show the active OpenCode CLI and the targets of update commands."""
+        return self.resolved_path is not None and (
+            self.active_cli is True
+            or (self.command is not None and self.command_kind == "update")
+        )
+
     def to_json(self) -> dict[str, Any]:
         """Return the component as a JSON-ready dict.
 
@@ -238,6 +257,7 @@ class Component:
             "command_kind": self.command_kind,
             "note": self.note,
             "resolved_path": self.resolved_path,
+            **({"active_cli": self.active_cli} if self.active_cli is not None else {}),
             "method": None if self.method is None else self.method.to_json(),
             **(
                 {"link_state": self.link_state}
@@ -704,11 +724,13 @@ class _Installed:
     read_at: float
     link_state: str | None = None
     note: str | None = None
+    identity: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
             "version": self.version,
             "missing": self.missing,
+            **({"identity": self.identity} if self.identity is not None else {}),
             "error": self.error,
             "read_at": self.read_at,
             **(
@@ -763,6 +785,12 @@ def _installed_command(
         run_env = dict(env)
     if not argv:
         return None
+    return _command_version(source, argv, run_env, deadline)
+
+
+def _command_version(
+    source: Source, argv: list[str], run_env: Mapping[str, str], deadline: float
+) -> str:
     shown = shlex.join([Path(argv[0]).name, *argv[1:]])
     code, out, err = run_command(argv, run_env, deadline)
     if code != 0:
@@ -1049,8 +1077,15 @@ def _installed_from_json(value: object) -> _Installed | None:
         return None
     if not missing and version is None and error is None and link_state is None:
         return None
+    identity = value.get("identity")
     return _Installed(
-        None if missing else version, missing, error, read_at, link_state, note
+        None if missing else version,
+        missing,
+        error,
+        read_at,
+        link_state,
+        note,
+        identity if isinstance(identity, dict) else None,
     )
 
 
@@ -1195,14 +1230,10 @@ def _row(
 
 def _evaluate_versions(
     spec: Spec,
-    held: tuple[_Installed | None, _Newest | None],
+    found: _Installed | None,
+    held_newest: _Newest | None,
     options: _Options,
 ) -> _Outcome:
-    held_installed, held_newest = held
-    if options.installed:
-        found = _read_installed(spec, options.env, options.deadline, options.now)
-    else:
-        found = held_installed
     if spec.newest.kind == "none":
         state = CHECK_FAILED
         error = "installed version: not read and nothing cached"
@@ -1282,11 +1313,16 @@ def _evaluate_versions(
     return _Outcome(row, found, reported)
 
 
-def _dpkg_owner(resolved: Path, options: _Options) -> str | None:
+_PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?")
+
+
+def _dpkg_owner(
+    resolved: Path, options: _Options, binary: str | None = None
+) -> str | None:
     if not options.installed:
         return None
     try:
-        binary = _tool("dpkg-query", options.env)
+        binary = binary or _tool("dpkg-query", options.env)
         code, out, _err = run_command(
             [binary, "-S", str(resolved)], options.env, options.deadline
         )
@@ -1296,11 +1332,7 @@ def _dpkg_owner(resolved: Path, options: _Options) -> str | None:
     if code != 0 or len(lines) != 1:
         return None
     package, separator, owned = lines[0].partition(": ")
-    if (
-        not separator
-        or owned != str(resolved)
-        or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?", package)
-    ):
+    if not separator or owned != str(resolved) or not _PACKAGE_NAME.fullmatch(package):
         return None
     return package
 
@@ -1312,6 +1344,7 @@ def _update_command(
     method_path: Path | None,
     options: _Options,
     installed: str | None,
+    owner: str | None = None,
 ) -> tuple[str, Method | None]:
     command = shlex.join([launcher, *shlex.split(spec.updater or "")[1:]])
     matched = None
@@ -1341,7 +1374,11 @@ def _update_command(
             if method.path == "{prefix}/lib/node_modules/{package}":
                 folder = Path(values["prefix"]) / "lib" / "node_modules"
         else:
-            package = _dpkg_owner(resolved, options)
+            package = (
+                owner
+                if spec.installed.engine == "opencode"
+                else _dpkg_owner(resolved, options)
+            )
             if package is None:
                 continue
             values["package"] = package
@@ -1384,18 +1421,7 @@ def _shim_target(resolved: Path) -> Path:
     return resolved
 
 
-def _evaluate(
-    spec: Spec,
-    held: tuple[_Installed | None, _Newest | None],
-    options: _Options,
-) -> _Outcome:
-    outcome = _evaluate_versions(spec, held, options)
-    if spec.installed.engine is None:
-        return outcome
-    launcher = status.locate(spec.installed.engine, options.env)
-    if launcher is None:
-        row = _row(spec, MISSING, None, outcome.component.newest, None)
-        return replace(outcome, component=row)
+def _launcher_paths(launcher: str) -> tuple[Path | None, Path | None]:
     resolved = None
     with contextlib.suppress(OSError, RuntimeError):
         resolved = Path(launcher).resolve(strict=True)
@@ -1404,12 +1430,24 @@ def _evaluate(
         target = _shim_target(resolved)
         with contextlib.suppress(OSError, RuntimeError):
             resolved, method_path = target.resolve(strict=True), target
+    return resolved, method_path
+
+
+def _engine_update(
+    spec: Spec,
+    outcome: _Outcome,
+    options: _Options,
+    launcher: str,
+    resolved: Path | None,
+    method_path: Path | None,
+    owner: str | None = None,
+) -> _Outcome:
     row = replace(
         outcome.component, resolved_path=None if resolved is None else str(resolved)
     )
     if spec.updater is not None:
         command, method = _update_command(
-            spec, launcher, resolved, method_path, options, row.installed
+            spec, launcher, resolved, method_path, options, row.installed, owner
         )
         row = replace(row, method=method)
         if row.status == UPDATE_AVAILABLE:
@@ -1424,6 +1462,327 @@ def _evaluate(
                 ),
             )
     return replace(outcome, component=row)
+
+
+_DESKTOP_ID = "opencode-desktop"
+_DESKTOP_DOWNLOAD = "OpenCode Desktop amd64 .deb from https://opencode.ai/download"
+_DESKTOP_OWNERS = ("opencode", "opencode:amd64")
+
+
+def _desktop_install(spec: Spec, options: _Options) -> _Installed | None:
+    """Identify the amd64 package by its record and both owned paths."""
+    env = options.env
+    desktop, cli = status.opencode_paths()
+    try:
+        # A restricted PATH may omit both /usr/bin/opencode and dpkg-query.
+        binary = _which("dpkg-query", env) or str(desktop.with_name("dpkg-query"))
+        code, out, _ = run_command(
+            [
+                binary,
+                "-W",
+                "-f=${db:Status-Status}\t${Version}\t${Architecture}",
+                "opencode",
+            ],
+            env,
+            options.deadline,
+        )
+    except ReadError:
+        return None
+    match = re.fullmatch(r"installed\t([0-9]+(?:\.[0-9]+)+)\tamd64\n?", out)
+    if code != 0 or not match or dotted(match[1]) < (2, 6):
+        return None
+    if any(
+        _dpkg_owner(path, options, binary) not in _DESKTOP_OWNERS
+        for path in (desktop, cli)
+    ):
+        return None
+
+    error = None
+    if not desktop.is_file() or not os.access(desktop, os.X_OK):
+        error = "Desktop launcher is missing or not executable"
+    elif (
+        not cli.is_file()
+        or not os.access(cli, os.X_OK)
+        or status.same_program(cli, desktop)
+    ):
+        error = "bundled CLI is missing or not executable"
+    else:
+        try:
+            version = _command_version(
+                spec.installed, [str(cli), "--version"], env, options.deadline
+            )
+            if dotted(version) != dotted(match[1]):
+                error = "bundled CLI version differs from the Desktop package"
+        except ReadError as exc:
+            error = str(exc)
+    return _Installed(match[1], False, error, options.now)
+
+
+@dataclass(frozen=True)
+class _OpenCodeSelection:
+    """The launcher, its update target and the on-disk identity at selection."""
+
+    launcher: str | None
+    resolved: Path | None
+    method_path: Path | None
+    kind: str
+    files: dict[str, Any]
+
+
+def _opencode_selection(
+    env: Mapping[str, str], *, system_cli: Callable[[], bool]
+) -> _OpenCodeSelection:
+    launcher, encountered = status.opencode_launcher(env, system_cli=system_cli)
+    gui, cli = status.opencode_paths()
+    resolved, method_path = _launcher_paths(launcher) if launcher else (None, None)
+    if launcher is None:
+        footprint = encountered or os.path.lexists(gui) or os.path.lexists(cli)
+        kind = "unavailable" if footprint else "missing"
+    elif resolved is None or (
+        status.same_program(resolved, gui)
+        and not status.same_program(Path(launcher), gui)
+    ):
+        kind = "unavailable"
+    elif status.same_program(Path(launcher), cli) or status.same_program(resolved, cli):
+        kind = "bundled"
+    else:
+        kind = "independent"
+    files = {
+        "launcher": status.file_identity(Path(launcher)) if launcher else None,
+        "target": status.file_identity(resolved) if resolved else None,
+        "method_path": str(method_path) if method_path else None,
+        "gui": status.file_identity(gui),
+        "cli": status.file_identity(cli),
+    }
+    return _OpenCodeSelection(launcher, resolved, method_path, kind, files)
+
+
+def _unchanged(selection: _OpenCodeSelection, env: Mapping[str, str]) -> bool:
+    gui, _ = status.opencode_paths()
+    return selection == _opencode_selection(
+        env,
+        system_cli=lambda: (
+            selection.resolved == gui and selection.kind == "independent"
+        ),
+    )
+
+
+def command_current(item: Component, env: Mapping[str, str]) -> bool:
+    """Check a displayed OpenCode command against the current files only."""
+    selection = item.opencode_selection
+    return selection is not None and _unchanged(selection, env)
+
+
+def _cached_desktop(
+    found: _Installed, selection: _OpenCodeSelection
+) -> _Installed | None:
+    """Verify the package observation independently of the active launcher."""
+    identity = found.identity or {}
+    files = identity.get("files")
+    desktop = _installed_from_json(identity.get("desktop"))
+    if (
+        identity.get("package") != "opencode:amd64"
+        or not isinstance(files, dict)
+        or files.get("gui") != selection.files["gui"]
+        or files.get("cli") != selection.files["cli"]
+        or desktop is None
+        or desktop.version is None
+        or desktop.missing
+        or desktop.identity is not None
+        or desktop.link_state is not None
+        or not _DOTTED.fullmatch(desktop.version)
+        or dotted(desktop.version) < (2, 6)
+        or desktop.read_at != found.read_at
+        or desktop.to_json() != identity.get("desktop")
+        or (identity.get("kind") != "independent" and found.version != desktop.version)
+    ):
+        return None
+    return desktop
+
+
+def _read_opencode(
+    spec: Spec,
+    selection: _OpenCodeSelection,
+    options: _Options,
+) -> tuple[_Installed, _Installed | None, str | None]:
+    """Probe the package independently of the selected CLI."""
+    desktop = _desktop_install(spec, options)
+    launcher, resolved = selection.launcher, selection.resolved
+    if selection.kind == "independent" and launcher and resolved:
+        owner = _dpkg_owner(resolved, options)
+        try:
+            if status.file_identity(Path(launcher)) != selection.files["launcher"]:
+                raise ReadError("OpenCode launcher changed")
+            version = _command_version(
+                spec.installed, [launcher, "--version"], options.env, options.deadline
+            )
+            found = _Installed(version, False, None, options.now)
+        except ReadError as exc:
+            found = _Installed(None, False, str(exc), options.now)
+        return found, desktop, owner
+    if desktop:
+        return desktop, desktop, None
+    if selection.kind == "missing":
+        return _Installed(None, True, None, options.now), None, None
+    error = "cannot verify the OpenCode Desktop package"
+    return _Installed(None, False, error, options.now), None, None
+
+
+def _desktop_row(outcome: _Outcome, active: bool) -> _Outcome:
+    """Keep manual guidance independent of the CLI's updater and major version."""
+    _, cli = status.opencode_paths()
+    repair = outcome.installed is not None and outcome.installed.error
+    action = "Repair by reinstalling" if repair else "To update, download and install"
+    row = replace(
+        outcome.component,
+        label="OpenCode Desktop + CLI" + (" (active CLI)" if active else ""),
+        active_cli=active,
+        resolved_path=os.path.realpath(cli) if active else None,
+        command=None,
+        command_kind=None,
+        note=f"{action} the {_DESKTOP_DOWNLOAD}.",
+    )
+    return replace(outcome, component=row)
+
+
+def _opencode(
+    spec: Spec,
+    held: tuple[_Installed | None, _Newest | None],
+    options: _Options,
+) -> tuple[_Outcome, ...]:
+    """Evaluate one selected CLI and an optional separate Desktop installation."""
+    found, newest = held
+    owner = None
+    desktop = None
+    if found and found.identity:
+        owner = found.identity.get("owner")
+        if not isinstance(owner, str) or not _PACKAGE_NAME.fullmatch(owner):
+            owner = None
+
+    def system_cli() -> bool:
+        gui, _ = status.opencode_paths()
+        return status.cli_package(
+            _dpkg_owner(gui, options) if options.installed else owner
+        )
+
+    selection = _opencode_selection(options.env, system_cli=system_cli)
+    if options.installed:
+        found, desktop, owner = _read_opencode(spec, selection, options)
+    elif found:
+        desktop = _cached_desktop(found, selection)
+    elif selection.kind == "missing" and newest is None:
+        row = _row(spec, MISSING, None, None, None)
+        return (_Outcome(replace(row, opencode_selection=selection), None, None),)
+
+    if found:
+        identity = {
+            "files": selection.files,
+            "kind": selection.kind,
+            "version": found.version,
+            "missing": found.missing,
+            "package": "opencode:amd64" if desktop else None,
+            "desktop": desktop.to_json() if desktop else None,
+            "owner": owner,
+        }
+        if options.installed:
+            found = replace(found, identity=identity)
+        elif found.identity != identity or (
+            found.missing and (selection.kind != "missing" or desktop is not None)
+        ):
+            found = None if selection.kind == "independent" else desktop
+            owner = None
+    if not options.installed and options.newest == "due":
+        options = replace(options, newest="never")
+    outcome = _evaluate_versions(spec, found, newest, options)
+    if options.installed and not _unchanged(selection, options.env):
+        found = desktop = None
+    if found is None:
+        row = _row(
+            spec,
+            CHECK_FAILED,
+            None,
+            outcome.component.newest,
+            "OpenCode installation needs a live check",
+        )
+        outcome = _Outcome(row, None, outcome.newest)
+        if not desktop:
+            return (outcome,)
+    elif found.missing:
+        row = replace(outcome.component, opencode_selection=selection)
+        return (replace(outcome, component=row),)
+    if selection.kind != "independent" or not selection.launcher:
+        if desktop:
+            return (_desktop_row(outcome, selection.kind == "bundled"),)
+        row = replace(
+            outcome.component,
+            active_cli=False,
+            command=None,
+            command_kind=None,
+            note=f"For Desktop, reinstall the {_DESKTOP_DOWNLOAD}.",
+        )
+        return (replace(outcome, component=row),)
+
+    row = replace(
+        outcome.component,
+        label="OpenCode (active CLI)",
+        active_cli=True,
+        resolved_path=str(selection.resolved),
+        opencode_selection=selection,
+    )
+    if found is None:
+        active = replace(outcome, component=row)
+    elif desktop and owner in _DESKTOP_OWNERS:
+        row = replace(
+            row,
+            command=None,
+            command_kind=None,
+            note="Check the OpenCode package ownership.",
+        )
+        active = replace(outcome, component=row)
+    else:
+        active = _engine_update(
+            spec,
+            replace(outcome, component=row),
+            options,
+            selection.launcher,
+            selection.resolved,
+            selection.method_path,
+            owner,
+        )
+    if not desktop:
+        return (active,)
+    # Both installations share the GitHub release read, even on refresh.
+    separate = _evaluate_versions(
+        replace(spec, id=_DESKTOP_ID),
+        desktop,
+        outcome.newest,
+        replace(options, newest="never", force_newest=()),
+    )
+    return active, _desktop_row(separate, False)
+
+
+def _evaluate(
+    spec: Spec,
+    held: tuple[_Installed | None, _Newest | None],
+    options: _Options,
+) -> tuple[_Outcome, ...]:
+    if spec.installed.engine == "opencode":
+        return _opencode(spec, held, options)
+    found = (
+        _read_installed(spec, options.env, options.deadline, options.now)
+        if options.installed
+        else held[0]
+    )
+    outcome = _evaluate_versions(spec, found, held[1], options)
+    if spec.installed.engine is None:
+        return (outcome,)
+    launcher = status.locate(spec.installed.engine, options.env)
+    if launcher is None:
+        row = _row(spec, MISSING, None, outcome.component.newest, None)
+        return (replace(outcome, component=row),)
+    return (
+        _engine_update(spec, outcome, options, launcher, *_launcher_paths(launcher)),
+    )
 
 
 def read(
@@ -1446,7 +1805,8 @@ def read(
 
     Args:
         env: The environment; `None` reads `os.environ`.
-        installed: Read installed versions; False uses the cached ones.
+        installed: Read installed versions. False uses cached ones and skips
+            automatic OpenCode release reads.
         newest: `due` reads newest versions whose cached read is missing or
             `MAX_AGE` seconds old or older, `always` reads them all, `never`
             uses the cache.
@@ -1483,23 +1843,25 @@ def read(
     )
     held = _load_cache(env)
     with ThreadPoolExecutor(max_workers=max(1, len(selected))) as pool:
-        outcomes = list(
+        groups = list(
             pool.map(
                 lambda spec: _evaluate(spec, held.get(spec.id, (None, None)), options),
                 selected,
             )
         )
+    # The first outcome holds the installed snapshot for the entire spec.
     entries = {
         spec.id: (
-            outcome.installed,
+            group[0].installed if installed else held.get(spec.id, (None, None))[0],
             None
             if spec.newest.kind == "none"
-            else outcome.newest or held.get(spec.id, (None, None))[1],
+            else group[0].newest or held.get(spec.id, (None, None))[1],
         )
-        for spec, outcome in zip(selected, outcomes, strict=True)
+        for spec, group in zip(selected, groups, strict=True)
     }
     if installed or newest != "never" or force_newest:
         _save_cache(entries, env, preserve=skipped)
+    outcomes = [outcome for group in groups for outcome in group]
     return DepsReport(
         components=tuple(outcome.component for outcome in outcomes),
         installed_read_at={

@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,9 @@ T0 = 1_800_000_000.0
 
 
 @pytest.fixture
-def env(tmp_path: Path) -> dict[str, str]:
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(tmp_path / "desktop/opencode"))
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(tmp_path / "desktop/opencode-cli"))
     home = tmp_path / "home"
     home.mkdir()
     bin_dir = tmp_path / "bin"
@@ -333,7 +336,235 @@ def test_opencode_desktop_cli_selection(
     override = {**env, "PATH": f"{custom.parent}:{env['PATH']}"}
     assert status.locate("opencode", override) == str(custom)
     cli.chmod(0o644)
-    assert status.locate("opencode", env) == str(desktop)
+    assert status.locate("opencode", env) is None
+    fallback = {**env, "PATH": f"{env['PATH']}:{custom.parent}"}
+    result = status.check("opencode", fallback)
+    assert result.binary == str(custom)
+    assert result.state == status.CONNECTED
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("damage", ["missing", "loop", "gui", "non-executable"])
+def test_opencode_never_probes_gui(
+    env: dict[str, str],
+    tmp_path: Path,
+    fallback: bool,
+    damage: str,
+) -> None:
+    """Skip Desktop aliases both on PATH and in the vendor install folder."""
+    marker = tmp_path / "ran-gui"
+    gui = _stub(tmp_path / "app", "rune", f'echo ran > "{marker}"')
+    desktop, cli = status.opencode_paths()
+    desktop.parent.mkdir()
+    desktop.symlink_to(gui)
+    folder = Path(env["HOME"]) / ".opencode/bin" if fallback else _bin(env)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "opencode").symlink_to(desktop)
+    if damage == "loop":
+        cli.symlink_to(cli)
+    elif damage == "gui":
+        cli.symlink_to(gui)
+    elif damage == "non-executable":
+        cli.touch()
+    result = status.check("opencode", env)
+    assert result.state == status.CHECK_FAILED
+    assert not result.installed and not result.connected
+    assert result.binary is result.version is result.signed_in is None
+    assert result.reason and "Desktop amd64 .deb" in result.reason
+    assert "https://opencode.ai/download" in result.reason
+    assert all(req.fix is None for req in result.requirements)
+    assert not marker.exists()
+
+
+def test_opencode_dangling_cli_alias_and_absent_install(
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switch between fresh install and repair without running any tool."""
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("engine discovery started a subprocess")
+
+    monkeypatch.setattr(status.subprocess, "Popen", unexpected)
+    missing = status.read(env, now=T0)["opencode"]
+    assert missing.state == status.NOT_INSTALLED
+    assert missing.requirements[0].fix == status.INSTALL["opencode"]
+    _, cli = status.opencode_paths()
+    alias = _bin(env) / "opencode"
+    alias.symlink_to(cli)
+    damaged = status.read(env, now=T0 + 1)["opencode"]
+    assert damaged.state == status.CHECK_FAILED
+    assert damaged.reason and "Repair" in damaged.reason
+    assert all(req.fix is None for req in damaged.requirements)
+    assert status.read(env, now=T0 + 2)["opencode"] == damaged
+    alias.unlink()
+    assert status.read(env, now=T0 + 3)["opencode"].requirements == missing.requirements
+
+
+def test_opencode_cached_sign_in_replaced_by_repair(env: dict[str, str]) -> None:
+    """Drop a sign-in command after the selected Desktop CLI disappears."""
+    desktop, cli = status.opencode_paths()
+    _stub(desktop.parent, desktop.name, "exit 1")
+    _stub(cli.parent, cli.name, OPENCODE_OK.replace("OpenRouter api", "0 credentials"))
+    (_bin(env) / "opencode").symlink_to(desktop)
+    first = status.read(env, now=T0)["opencode"]
+    assert first.requirements[1].fix == f"{cli} auth login"
+    cli.unlink()
+    broken = status.read(env, now=T0 + 1)["opencode"]
+    assert broken.state == status.CHECK_FAILED
+    assert all(req.fix is None for req in broken.requirements)
+    _stub(cli.parent, cli.name, OPENCODE_OK)
+    assert status.read(env, now=T0 + 2)["opencode"].connected
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_opencode_selection_changes_refresh_only_opencode(
+    env: dict[str, str],
+    alias: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switch between Desktop and independent CLIs without losing other snapshots."""
+    desktop, cli = status.opencode_paths()
+    _stub(desktop.parent, desktop.name, "exit 1")
+    _stub(cli.parent, cli.name, OPENCODE_OK.replace("0.9.0", "opencode v2.6.3"))
+    independent = _stub(Path(env["HOME"]) / ".opencode/bin", "opencode", OPENCODE_OK)
+    link = _bin(env) / "opencode"
+    if alias:
+        link.symlink_to(independent)
+    else:
+        env["PATH"] += f":{desktop.parent}"
+    first = status.read(env, now=T0)
+    if alias:
+        link.unlink()
+        link.symlink_to(cli)
+    else:
+        env["PATH"] = f"{independent.parent}:{env['PATH']}"
+    with monkeypatch.context() as patch:
+
+        def forbidden(*args: object, **kwargs: object) -> None:
+            pytest.fail("saved connection read inspected launchers")
+
+        patch.setattr(status, "opencode_launcher", forbidden)
+        assert status.cached(env) == first
+        assert status.preflight_cache("codex", env) == first
+    assert status.preflight_cache("opencode", env) is None
+    second = status.read(env, now=T0 + 1)
+    assert second["codex"] == first["codex"] and second["claude"] == first["claude"]
+    assert second["opencode"].version == ("opencode v2.6.3" if alias else "0.9.0")
+    if alias:
+        link.unlink()
+        link.symlink_to(independent)
+    else:
+        env["PATH"] = str(desktop.parent)
+    assert status.read(env, now=T0 + 2)["opencode"].version == first["opencode"].version
+
+
+def test_opencode_system_cli_alias_reuses_verified_owner(
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A verified CLI-only owner works through an alias without cached probes."""
+    desktop, _ = status.opencode_paths()
+    _stub(desktop.parent, desktop.name, OPENCODE_OK)
+    _stub(_bin(env), "dpkg-query", 'echo "opencode-cli:amd64: $2"')
+    alias = _bin(env) / "opencode"
+    alias.symlink_to(desktop)
+    held = status.read(env, now=T0)
+    assert held["opencode"].connected
+    assert held["opencode"].binary == str(alias)
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("unchanged CLI-only package started a command")
+
+    monkeypatch.setattr(status.subprocess, "Popen", unexpected)
+    assert status.read(env, now=T0 + 1) == held
+    assert status.preflight_cache("opencode", env) == held
+
+
+@pytest.mark.parametrize("switch", ["--version", "auth"])
+def test_opencode_alias_changes_during_check(
+    env: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    switch: str,
+) -> None:
+    """Do not probe the GUI or publish credentials from a replaced CLI."""
+    desktop, cli = status.opencode_paths()
+    _stub(desktop.parent, desktop.name, "exit 1")
+    _stub(cli.parent, cli.name, OPENCODE_OK.replace("OpenRouter api", "0 credentials"))
+    standalone = _stub(tmp_path / "standalone", "opencode", OPENCODE_OK)
+    alias = _bin(env) / "opencode"
+    alias.symlink_to(standalone)
+    probe = status.run_probe
+    calls = []
+
+    def redirect(argv: list[str], environment: Mapping[str, str]) -> tuple[int, str]:
+        calls.append(argv[1])
+        result = probe(argv, environment)
+        if argv[1] == switch:
+            alias.unlink()
+            alias.symlink_to(desktop if switch == "--version" else cli)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(status, "run_probe", redirect)
+        result = status.read(env, now=T0)["opencode"]
+    assert calls == (["--version"] if switch == "--version" else ["--version", "auth"])
+    assert result.state == status.CHECK_FAILED and not result.connected
+    assert result.signed_in is result.version is None
+    assert all(req.fix is None for req in result.requirements)
+    assert status.preflight_cache("opencode", env) is None
+    assert status.read(env, now=T0 + 1)["opencode"].state == status.NOT_SIGNED_IN
+
+
+def test_opencode_setup_rejects_shadowed_sign_in(env: dict[str, str]) -> None:
+    """A GUI can shadow a bare command even when Ember finds the same fallback."""
+    binary = _stub(
+        _bin(env), "opencode", OPENCODE_OK.replace("OpenRouter api", "0 credentials")
+    )
+    item = status.check("opencode", env)
+    assert status.setup_current(item, "opencode auth login", env)
+    desktop, _ = status.opencode_paths()
+    _stub(desktop.parent, desktop.name, "exit 1")
+    env["PATH"] = f"{desktop.parent}:{env['PATH']}"
+    assert status.locate("opencode", env) == str(binary)
+    assert not status.setup_current(item, "opencode auth login", env)
+
+
+def test_opencode_partial_recheck_preserves_concurrent_refresh(
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Complete another full refresh inside the OpenCode-only probe."""
+    first = status.read(env, now=T0)
+    assert first["codex"].state == first["claude"].state == status.NOT_INSTALLED
+    _connect_all(env)
+    probe = status.run_probe
+    refreshed: dict[str, status.EngineStatus] = {}
+
+    def refresh(argv: list[str], environment: Mapping[str, str]) -> tuple[int, str]:
+        monkeypatch.setattr(status, "run_probe", probe)
+        refreshed.update(status.read(env, now=T0 + 2, refresh=True))
+        return probe(argv, environment)
+
+    monkeypatch.setattr(status, "run_probe", refresh)
+    partial = status.read(env, now=T0 + 1)
+    assert partial["opencode"].connected
+    assert partial["codex"].connected and partial["claude"].connected
+    assert status.cached(env) == refreshed
+
+
+def test_opencode_legacy_cache_rechecks_alias(env: dict[str, str]) -> None:
+    """A launcher string alone cannot identify the executable behind an alias."""
+    _, cli = status.opencode_paths()
+    _stub(cli.parent, cli.name, OPENCODE_OK)
+    (_bin(env) / "opencode").symlink_to(cli)
+    status.read(env, now=T0)
+    path = status.cache_path(env)
+    data = json.loads(path.read_text())
+    del data["opencode_target"]
+    path.write_text(json.dumps(data))
+    assert status.read(env, now=T0 + 1)["opencode"].checked_at == T0 + 1
 
 
 def test_opencode_found_in_its_install_folder(env: dict[str, str]) -> None:

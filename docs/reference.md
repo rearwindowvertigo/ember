@@ -448,6 +448,29 @@ Each check is a local command with a 10-second timeout:
 | `opencode` | `opencode` on `PATH` (the bundled CLI for the desktop package), else `~/.opencode/bin/opencode` | `opencode auth list` (`--standalone` with OpenCode 2) | it exits 0 and lists at least one connected integration |
 | `claude` | `claude` on `PATH` | `claude auth status --json` | it prints `"loggedIn": true` |
 
+For OpenCode, a launcher pointing to `/usr/bin/opencode` selects
+`/usr/share/opencode/opencode-cli`. Ember skips that entry if the bundled
+CLI is missing, is not executable or points back to the GUI. The same rule
+applies to the fallback in `~/.opencode/bin`. Engine checks, model lists,
+runs and sandbox probes use the same selection.
+
+A CLI-only Debian package can also provide `/usr/bin/opencode`. When
+that file is a regular executable, is not a symlink and the bundled
+CLI path is absent, live discovery checks `dpkg-query -S`. Ember uses
+the executable as an independent CLI only if its sole owner is
+`opencode-cli` or `opencode-ai`, optionally qualified by architecture.
+Ambiguous ownership leaves the launcher unavailable.
+
+If Ember encounters the Desktop launcher or a link to the bundled CLI,
+it continues looking for a usable CLI when the bundled one is unavailable.
+If none is found, Engines, `emb engines` and run preflight report
+`check failed` and direct the owner to reinstall the Desktop amd64
+`.deb` from <https://opencode.ai/download>. Both requirement fixes are
+null. With no CLI and no Desktop path encountered, Ember offers the
+standalone installer. A dangling link to either Desktop package path
+counts as a Desktop encounter. A dangling link to a removed standalone
+CLI does not.
+
 Each CLI is also run with `--version`. `claude` runs without the variables
 whose names start with `CLAUDE_CODE_`, `CLAUDECODE` or `ANTHROPIC_`.
 
@@ -455,8 +478,8 @@ whose names start with `CLAUDE_CODE_`, `CLAUDECODE` or `ANTHROPIC_`.
 
 | State | When |
 |---|---|
-| `not installed` | The CLI is not found |
-| `check failed` | A check could not run, exited with an unexpected code, printed something unexpected or timed out; `reason` names the command and, when it printed something, its first line of output |
+| `not installed` | The CLI is absent and no OpenCode Desktop launcher or bundled CLI link was encountered |
+| `check failed` | OpenCode Desktop has no usable CLI, or a check could not run, exited with an unexpected code, printed something unexpected or timed out. For command failures `reason` names the command and, when it printed something, its first line of output |
 | `not signed in` | The sign-in check ran and found no sign-in |
 | `connected` | Every requirement is met |
 
@@ -466,8 +489,15 @@ that failed.
 Results are cached in `$XDG_CACHE_HOME/ember/engines.json` (default
 `~/.cache/ember/engines.json`), mode 600 in a mode 700 folder, replaced whole
 on each write. `emb engines` uses the cache while it is valid, and checks the
-engines when there is no valid cache or with `--refresh`. Nothing refreshes it
-on a timer.
+engines when there is no valid cache or with `--refresh`. The cache records
+the OpenCode launcher and its resolved file identity. Engine status reads
+and OpenCode run and flow preflight check that selection again, including
+symlink targets. Ember records the target before probing, verifies it
+before authentication and discards the results if it changes during
+the check. A changed selection refreshes only OpenCode. If a full refresh
+replaces the saved connections during that check, Ember keeps the newer
+snapshot. Benchmarks and settings use the saved connections without
+inspecting launchers. Nothing refreshes the cache on a timer.
 
 Text output has one line per engine, `<engine>: <state>[, <version>][:
 <reason>]`, followed by one indented line per unmet requirement,
@@ -4731,7 +4761,7 @@ The list is `ember/data/components.toml` in the package:
 | id | Label | Group | Installed version | Newest version | Update | Install |
 |---|---|---|---|---|---|---|
 | `codex` | Codex | `apps` | `codex --version`, `codex-cli (\S+)` | `version` of `https://registry.npmjs.org/@openai/codex/latest` | Detected install method | `npm install -g @openai/codex` |
-| `opencode` | OpenCode | `apps` | `opencode --version`, `1.19.5` or `opencode v2.2.5` | the highest non-draft, non-prerelease tag of `https://api.github.com/repos/anomalyco/opencode/releases?per_page=100` | `opencode upgrade --major` with OpenCode 1 installed; with OpenCode 2, the detected install method, else `opencode upgrade` | `curl -fsSL https://opencode.ai/v2/install \| bash` |
+| `opencode` | OpenCode (independent CLI) | `apps` | `opencode --version`, `1.19.5` or `opencode v2.2.5` | the highest non-draft, non-prerelease tag of `https://api.github.com/repos/anomalyco/opencode/releases?per_page=100` | `opencode upgrade --major` with OpenCode 1 installed; with OpenCode 2, the detected install method, else `opencode upgrade` | `curl -fsSL https://opencode.ai/v2/install \| bash` |
 | `claude` | Claude Code | `apps` | `claude --version`, `^(\S+) \(Claude Code\)$` | the text of `https://downloads.claude.ai/claude-code-releases/<channel>`, where `<channel>` is `autoUpdatesChannel` from Claude Code's `settings.json` (in `CLAUDE_CONFIG_DIR`, else `~/.claude`): `stable`, or `latest` when it is unset or anything else; a version cached from another channel is read again | Detected install method | `curl -fsSL https://claude.ai/install.sh \| bash` |
 | `claude-desktop` | Claude Desktop | `apps` | apt `claude-desktop` | apt | `sudo apt install --only-upgrade claude-desktop` | none; note "Not installed." |
 | `ember` | Ember | `apps` | apt `ember` | `apt-index` for `ember` at `https://rearwindowvertigo.github.io/ember/apt/dists/stable/main/binary-amd64/Packages` | none. The note is "Update Ember in the app or with apt." | none |
@@ -4793,13 +4823,34 @@ other components count only when missing or when an update is available.
 Components with newest kind `none` are skipped in every newest mode,
 including `--refresh`, and excluded from newest-read summaries.
 
+### OpenCode Desktop + CLI
+
+On each installed-version read Ember queries `dpkg-query -W` for
+`opencode`, regardless of which CLI wins on `PATH`. The Desktop package
+has status `installed`, architecture `amd64` and a dotted version of 2.6
+or later. Each of `/usr/bin/opencode` and
+`/usr/share/opencode/opencode-cli` must have a single owner reported by
+`dpkg-query -S`, either `opencode` or `opencode:amd64`.
+
+The package supplies one **OpenCode Desktop + CLI** row with its package
+version. When an independent CLI is selected, its row keeps `opencode`
+and the package row uses `opencode-desktop`. Otherwise the package row
+uses `opencode`. Both use the same GitHub release read. The active row
+shows “active CLI” and the resolved path. JSON marks it with
+`"active_cli": true`.
+
+The Desktop row has no command or update method. Its note directs the
+owner to the amd64 Desktop `.deb` at <https://opencode.ai/download>.
+A missing or unusable launcher or CLI, a failed CLI version check or a
+CLI version different from the package gives `check failed` with a
+reinstall note. When the selected path indicates Desktop but the package
+cannot be verified, Ember withholds install and update commands.
+
 ### Update methods
 
-For Codex, OpenCode and Claude Code, Ember finds the launcher on `PATH`, or
-at an engine's known location outside `PATH` (`~/.opencode/bin/opencode` for
-OpenCode), and follows its symlinks. When `opencode` resolves to
-`/usr/bin/opencode` and `/usr/share/opencode/opencode-cli` is executable,
-Ember uses that bundled CLI for checks, updates and runs.
+For Codex, independent OpenCode CLIs and Claude Code, Ember finds the
+launcher on `PATH` or at an engine's known location outside `PATH`
+(`~/.opencode/bin/opencode` for OpenCode), and follows its symlinks.
 Ember matches the resolved CLI path against `[[components.methods]]` in
 order. The first matching path supplies the update command. The dpkg
 method is tried after all path methods.
@@ -4853,9 +4904,23 @@ tool was installed." Codex has no vendor path method. When no executable
 is found, the component shows its existing install command and both
 `resolved_path` and `method` are null.
 
-The resolved path and method are read again on every read and are not
-cached. On a read using cached installed versions, path methods are still
-matched; dpkg is skipped and its method remains null.
+Ember resolves launchers and matches path methods again on cached reads.
+For Codex and Claude Code the dpkg method remains null on those reads.
+For OpenCode the installed read includes the launcher, resolved target,
+file identities, package ownership and any Desktop version and error.
+Cached display checks those files locally without running a command or
+fetching releases. When the active CLI changes, an unchanged verified
+Desktop package retains its version, update count and manual guidance.
+A newly selected independent CLI needs a live check before Ember offers
+an update. With no cached observation, no usable CLI and no Desktop
+evidence, Ember shows the missing CLI and its install command. Unrelated
+stale launcher files do not trigger Desktop repair.
+
+Dependencies and Engines check the selected OpenCode files before opening
+the confirmation dialog and again immediately before starting the terminal.
+If the target changes, Ember cancels the command. Dependencies reloads the
+cached report and asks the owner to use Check now. Engines requests a new
+engine check.
 
 ### Reads
 
@@ -4906,7 +4971,7 @@ both are null, except for skill commands and notes described above. `note`
 is `update_note` for `update available` or `newer upstream`, or `install_note`
 for `missing`, when there is no command for that status. It can also be
 the could-not-tell note alongside an update command when no install method
-matched; otherwise it is null.
+matched. OpenCode Desktop notes also appear for current and failed checks.
 
 ### Cache
 
@@ -4925,8 +4990,9 @@ it was. The skill installed read caches its link state and note.
 Text output has one line per component, in the order of the list:
 `<label>: <status>[, installed <version>][, newest <version>][: <error>]`,
 then an indented `update: <command>` or `install: <command>` line when there
-is a command. An engine shows `resolved path: <path>` only with an update
-command, alongside the could-not-tell note when no method matched. JSON
+is a command. An engine shows `resolved path: <path>` with an update
+command and for the active OpenCode CLI. Manual update and repair notes
+appear on an indented line. JSON
 keeps `resolved_path` and `method` for every component. Skill rows show the
 link state and any move-path or reinstall note.
 
