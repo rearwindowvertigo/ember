@@ -35,6 +35,7 @@ from ember.app import icons, theme, widgets
 from ember.app import tray as tray_module
 from ember.app.collector import Collector
 from ember.app.context import AppContext
+from ember.app.screens.dependencies import DependenciesScreen
 from ember.app.updater import Updater
 from ember.app.window import MainWindow
 
@@ -456,6 +457,9 @@ def stop(parts: EmberApp) -> None:
     if parts.stopped:
         return
     parts.stopped = True
+    dependencies = parts.window.screen_widget("dependencies")
+    if isinstance(dependencies, DependenciesScreen):
+        dependencies.stop_download()
     if parts.updater is not None:
         parts.updater.stop()
     parts.window.hide()

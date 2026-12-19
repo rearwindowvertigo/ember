@@ -15,10 +15,10 @@ from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication
 from pytestqt.qtbot import QtBot
 
-from ember import autostart, choices, db, deps, paths, updates
+from ember import autostart, choices, db, deps, opencode_download, paths, updates
 from ember.app import main, theme, updater
 from ember.app import tray as tray_module
-from ember.app.screens.dependencies import DependenciesScreen
+from ember.app.screens.dependencies import DependenciesScreen, DownloadDialog
 from ember.engines import status
 
 from .test_flows import FLOW, PANEL, make_flow, make_panel  # pyrefly: ignore[missing-import]
@@ -492,6 +492,73 @@ def test_stop_hides_everything_before_waiting_for_reads(
         main.stop(started)
         assert waits == [(12_000, False, False, False)]
         assert main.QUIT_WAIT_MS > 10_000
+
+
+@pytest.mark.parametrize("phase", ["prepare", "download"])
+def test_stop_cancels_desktop_request(
+    app_env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    monkeypatch.setattr(tray_module, "available", lambda: True)
+    item = deps.Component(
+        "opencode",
+        "OpenCode Desktop + CLI",
+        "apps",
+        deps.UPDATE_AVAILABLE,
+        "2.6.3",
+        "2.6.4",
+        None,
+        None,
+        None,
+        None,
+        download_available=True,
+    )
+    report = deps.DepsReport((item,), {"opencode": None}, {"opencode": None})
+    monkeypatch.setattr(deps, "read", lambda *_args, **_kwargs: report)
+    started = Event()
+    cancelled = Event()
+    dialogs: list[DownloadDialog] = []
+
+    def wait_for_stop(cancel: Event) -> None:
+        started.set()
+        if cancel.wait(5):
+            cancelled.set()
+
+    def prepare(
+        _row: deps.Component, _env: object, cancel: Event
+    ) -> opencode_download.Offer:
+        if phase == "prepare":
+            wait_for_stop(cancel)
+        return opencode_download.Offer("2.6.3", "2.6.4", 8, "c" * 64)
+
+    def confirm(dialog: DownloadDialog) -> int:
+        dialogs.append(dialog)
+        return 1
+
+    def download(
+        _row: deps.Component, _offer: object, _env: object, cancel: Event
+    ) -> Path:
+        wait_for_stop(cancel)
+        raise deps.ReadError("cancelled")
+
+    monkeypatch.setattr(opencode_download, "prepare", prepare)
+    monkeypatch.setattr(opencode_download, "download", download)
+    monkeypatch.setattr(DownloadDialog, "exec", confirm)
+    for parts in _start([], app_env, qtbot):
+        parts.window.show_screen("dependencies")
+        screen = parts.window.screen_widget("dependencies")
+        assert isinstance(screen, DependenciesScreen)
+        qtbot.waitUntil(lambda screen=screen: item.id in screen.tiles)
+        button = screen.tiles[item.id].download
+        assert button is not None
+        button.click()
+        qtbot.waitUntil(started.is_set)
+        parts.window.show_screen("overview")
+        parts.window.close_to_tray()
+        assert screen._cancel is not None and not screen._cancel.is_set()
+        main.stop(parts)
+        assert cancelled.is_set()
+        qtbot.waitUntil(lambda screen=screen: screen._cancel is None)
+        assert len(dialogs) == int(phase == "download")
 
 
 def test_flows_start_and_stop_with_app(app_env: dict[str, str], qtbot: QtBot) -> None:

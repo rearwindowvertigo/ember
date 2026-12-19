@@ -1993,6 +1993,9 @@ def test_opencode_desktop_package(
     assert report.counts() == int(newest != "2.6.3")
     assert item.installed == "2.6.3"
     assert item.to_json()["active_cli"] is (entry != "outside")
+    assert item.download_available == (newest == "2.7.0")
+    assert item.to_json().get("download_available", False) == item.download_available
+    assert deps.desktop_version(env) == item.installed
     assert item.resolved_path == (None if entry == "outside" else str(binary))
     assert item.method is item.command is item.command_kind is None
     assert ".deb from https://opencode.ai/download" in "\n".join(cli._deps_lines(item))
@@ -2019,6 +2022,9 @@ def test_opencode_desktop_repair(
     report = _opencode_report(env)
     item = _one(report)
     assert item.status == deps.CHECK_FAILED and item.installed == "2.6.3"
+    assert not item.download_available
+    with pytest.raises(deps.ReadError):
+        deps.desktop_version(env)
     assert item.command is item.command_kind is item.method is None
     assert "Repair" in "\n".join(cli._deps_lines(item))
     assert _opencode_report(env, cached=True) == report
@@ -2052,6 +2058,38 @@ def test_opencode_independent_and_desktop(
     assert selected.status == deps.CURRENT and selected.command is None
     assert selected.installed == "2.6.3" and selected.active_cli
     assert selected.id == "opencode" and selected.resolved_path == str(binary)
+
+
+def test_mixed_forced_opencode_refresh(
+    env: dict[str, str], desktop_package: tuple[Path, Path], tmp_path: Path
+) -> None:
+    _launcher(env, "opencode", tmp_path / "independent")
+    _opencode_report(env, newest="2.6.4")
+    fetch = Fetcher({OPENCODE_RELEASES_URL: '[{"tag_name":"v2.6.5"}]'})
+    for forced, version in [((), "2.6.4"), (("opencode",), "2.6.5"), ((), "2.6.5")]:
+        report = deps.read(
+            env,
+            components=(_engine_spec("opencode"),),
+            now=NOW + 1,
+            fetch=fetch,
+            force_newest=forced,
+        )
+        active, desktop = report.components
+        assert active.newest == desktop.newest == version
+        assert desktop.download_available
+    assert fetch.calls == [OPENCODE_RELEASES_URL]
+
+
+def test_mixed_download_only_on_desktop_update(
+    env: dict[str, str], desktop_package: tuple[Path, Path], tmp_path: Path
+) -> None:
+    _launcher(env, "opencode", tmp_path / "independent")
+    for newest in ("2.7.0", "2.7", "2.7.0.1"):
+        active, desktop = _opencode_report(env, newest=newest).components
+        assert not active.download_available and active.command
+        assert desktop.id == "opencode-desktop" and desktop.command is None
+        assert desktop.download_available == (newest == "2.7.0")
+        assert deps.desktop_version(env) == desktop.installed
 
 
 @pytest.mark.parametrize("change", ["old", "incomplete", "version", "path", "replaced"])
