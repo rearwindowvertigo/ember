@@ -4846,6 +4846,42 @@ CLI version different from the package gives `check failed` with a
 reinstall note. When the selected path indicates Desktop but the package
 cannot be verified, Ember withholds install and update commands.
 
+For a healthy Desktop package with an available three-part version update,
+Dependencies shows **Download and verify…**. Only that row has
+`"download_available": true` in `emb deps --json`. The CLI prints the
+manual guidance. Neither checking versions nor reading the cache downloads
+a package.
+
+The button checks the installed bundle and the highest stable `vX.Y.Z`
+among the 100 releases returned by GitHub for `anomalyco/opencode`.
+Both versions must match the row and `dpkg --compare-versions` must
+place the installed version before the release. Ember shows both versions,
+the GitHub URL, filename, byte count and SHA-256 for confirmation.
+It checks the offer again after confirmation and before saving the result.
+A changed offer requires a new confirmation. After Ember rejects a stale
+offer, the next **Check now** refreshes the shared OpenCode release even if
+the cached version is less than six hours old. For the download checks,
+Ember looks for `dpkg` and `dpkg-deb` on `PATH` and then in `/usr/bin`.
+
+Ember accepts one uploaded `opencode-desktop-linux-amd64.deb` of up to
+512 MiB. The download uses HTTPS on `github.com` and
+`release-assets.githubusercontent.com`. Ember checks the byte count and
+SHA-256 against GitHub metadata, then reads the package fields with
+`dpkg-deb --field`. They must identify `opencode`, the offered version
+and `amd64`. Ember performs no signature check.
+
+One download can run at a time. Quitting Ember cancels a pending check or
+download. Switching screens or hiding Ember in the tray leaves it running.
+Ember checks for cancellation one last time just before publishing the
+verified file. Cancellation by that point or a failure removes the staged
+files. A later click on Cancel leaves a completed download in place.
+Dependencies shows the verified file's path in a private folder under
+`$XDG_CACHE_HOME/ember/opencode-desktop/` (default
+`~/.cache/ember/opencode-desktop/`). The owner installs the file manually.
+Ember does not open or install it. When a report no longer offers the same
+update from the same installed version, Dependencies clears the path and
+installation guidance. The verified file remains in the cache.
+
 ### Update methods
 
 For Codex, independent OpenCode CLIs and Claude Code, Ember finds the
@@ -4937,7 +4973,9 @@ engine check.
 
 Every command runs with `LC_ALL=C`, standard input from `/dev/null` and a
 10-second deadline, in its own process group; at the deadline the whole group
-is killed. Every network read has a 10-second timeout. Requests to outside websites, here and for the models.dev catalogue, send `User-Agent: ember/<version>`.
+is killed. Every network read has a 10-second timeout. Version checks,
+OpenCode Desktop downloads and the models.dev catalogue send
+`User-Agent: ember/<version>`.
 
 Versions from `apt` and `apt-index` sources are compared with
 `dpkg --compare-versions`, including the epoch and revision. Every other
