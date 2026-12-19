@@ -6,8 +6,10 @@ sign-in check passes. Each check is a local command with a timeout of
 with an unexpected code, prints something unexpected or times out gives the
 state `check failed` with a reason, never an exception.
 
-Results are cached in `engines.json` in Ember's cache folder. The cache is
-read until a refresh is asked for; nothing refreshes it on a timer.
+Results are cached in `engines.json` in Ember's cache folder. OpenCode
+Desktop CLI selection is validated for live status reads and preflight.
+Snapshot readers use the saved connections without inspecting launchers.
+Nothing refreshes the cache on a timer.
 
 Every function takes an optional `env` mapping, which defaults to `os.environ`
 and supplies `HOME`, the XDG variables and `PATH`.
@@ -22,9 +24,9 @@ import shlex
 import shutil
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -136,11 +138,16 @@ class EngineStatus:
     checked_at: float
     """When the checks ran, in seconds since the epoch."""
 
+    opencode_target: list[str | int] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """OpenCode file identity captured before probing and cached separately."""
+
     def to_json(self) -> dict[str, Any]:
         """Return the status as a JSON-ready dict.
 
         Returns:
-            Every field, with `requirements` as a list of dicts.
+            Public status fields, with `requirements` as a list of dicts.
         """
         return {
             "engine": self.engine,
@@ -240,11 +247,101 @@ def _check_engine(engine: str) -> None:
         raise ValueError(f"unknown engine {engine!r}")
 
 
+def opencode_paths() -> tuple[Path, Path]:
+    """Return the Desktop launcher's and bundled CLI's package paths."""
+    return Path(_OPENCODE_DESKTOP), Path(_OPENCODE_CLI)
+
+
+def same_program(candidate: Path, program: Path) -> bool:
+    """Match a program through symlinks and hard links, including dangling paths."""
+    try:
+        return candidate.samefile(program)
+    except OSError:
+        return os.path.realpath(candidate) == os.path.realpath(program)
+
+
+def file_identity(path: Path) -> list[str | int]:
+    """Recognize a replaced executable even when the launcher name is unchanged."""
+    try:
+        info = path.stat()
+    except OSError:
+        try:
+            info = path.lstat()
+        except OSError:
+            return [str(path)]
+    return [
+        str(path),
+        os.path.realpath(path),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_ctime_ns,
+    ]
+
+
+def cli_package(owner: str | None) -> bool:
+    """Recognize explicit OpenCode CLI package names, optionally qualified."""
+    return bool(re.fullmatch(r"opencode-(?:cli|ai)(?::[a-z0-9-]+)?", owner or ""))
+
+
+def _system_cli(desktop: Path, env: Mapping[str, str]) -> bool:
+    """Verify a CLI-only package at the otherwise reserved GUI path."""
+    query = shutil.which("dpkg-query", path=env.get("PATH", os.defpath))
+    if query is None:
+        return False
+    try:
+        code, output = run_probe([query, "-S", str(desktop)], env)
+    except ProbeError:
+        return False
+    owner, _, path = output.rstrip("\n").partition(": ")
+    return code == 0 and path == str(desktop) and cli_package(owner)
+
+
+def opencode_candidates(env: Mapping[str, str]) -> list[Path]:
+    """List the PATH entries and vendor fallback in selection order."""
+    search = env.get("PATH", os.defpath)
+    folders = search.split(os.pathsep) if search else []
+    candidates = [Path(folder) / "opencode" for folder in folders]
+    candidates.append(paths.home_dir(env) / ".opencode/bin/opencode")
+    return candidates
+
+
+def opencode_launcher(
+    env: Mapping[str, str],
+    *,
+    system_cli: Callable[[], bool] | None = None,
+) -> tuple[str | None, bool]:
+    """Select a CLI and flag Desktop encounters. Cached callers supply ownership."""
+    desktop, cli = opencode_paths()
+    encountered = False
+    for candidate in opencode_candidates(env):
+        if not os.path.lexists(candidate):
+            continue
+        if same_program(candidate, desktop):
+            if (
+                not os.path.lexists(cli)
+                and not desktop.is_symlink()
+                and desktop.is_file()
+                and os.access(desktop, os.X_OK)
+                and (system_cli() if system_cli else _system_cli(desktop, env))
+            ):
+                return str(candidate.absolute()), encountered
+            encountered = True
+            candidate = cli
+            if same_program(cli, desktop):
+                continue
+        elif same_program(candidate, cli):
+            encountered = True
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.absolute()), encountered
+    return None, encountered
+
+
 def locate(engine: str, env: Mapping[str, str] | None = None) -> str | None:
     """Find an engine's CLI.
 
-    For OpenCode's desktop package, use its bundled CLI when available.
-    If OpenCode is absent from `PATH`, try `~/.opencode/bin/opencode`.
+    Substitute the bundled CLI for OpenCode Desktop, skipping unusable
+    launchers. Try `~/.opencode/bin/opencode` after the entries on `PATH`.
 
     Args:
         engine: `codex`, `opencode` or `claude`.
@@ -258,14 +355,9 @@ def locate(engine: str, env: Mapping[str, str] | None = None) -> str | None:
     """
     _check_engine(engine)
     env = _env(env)
+    if engine == "opencode":
+        return opencode_launcher(env)[0]
     found = shutil.which(engine, path=env.get("PATH", os.defpath))
-    if engine == "opencode" and found and os.path.realpath(found) == _OPENCODE_DESKTOP:
-        # The Rune desktop launcher also accepts --version but is not the CLI.
-        found = shutil.which(_OPENCODE_CLI) or found
-    if found is None and engine == "opencode":
-        candidate = paths.home_dir(env) / ".opencode" / "bin" / "opencode"
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            found = str(candidate)
     return None if found is None else os.path.abspath(found)
 
 
@@ -466,25 +558,92 @@ def _sign_in_fix(engine: str, binary: str, env: Mapping[str, str]) -> str:
     return shlex.join([program, *SIGN_IN_ARGS[engine]])
 
 
+def _local_launcher(
+    env: Mapping[str, str],
+    binary: str | None,
+    target: object,
+) -> tuple[str | None, bool]:
+    """Repeat selection without probing packages or trusting a changed system CLI."""
+    desktop, _ = opencode_paths()
+
+    def verified_system_cli() -> bool:
+        if not binary or target is None:
+            return False
+        saved = Path(binary)
+        return same_program(saved, desktop) and target == file_identity(saved)
+
+    return opencode_launcher(env, system_cli=verified_system_cli)
+
+
+def _same_target(env: Mapping[str, str], binary: str, target: object) -> bool:
+    return (
+        _local_launcher(env, binary, target)[0] == binary
+        and file_identity(Path(binary)) == target
+    )
+
+
+def setup_current(item: EngineStatus, command: str, env: Mapping[str, str]) -> bool:
+    """Verify the displayed OpenCode setup command without running any probes."""
+    if not any(not req.met and req.fix == command for req in item.requirements):
+        return False
+    if item.binary is None:
+        return item.state == NOT_INSTALLED and _local_launcher(env, None, None) == (
+            None,
+            False,
+        )
+    return (
+        _same_target(env, item.binary, item.opencode_target)
+        and _sign_in_fix("opencode", item.binary, env) == command
+    )
+
+
+def _changed_cli(item: EngineStatus) -> EngineStatus:
+    """Discard all probe results and commands when the selected CLI changed."""
+    return replace(
+        item,
+        state=CHECK_FAILED,
+        reason="OpenCode CLI changed during the check. Check again.",
+        version=None,
+        signed_in=None,
+        connected=False,
+        requirements=tuple(
+            replace(req, met=False, fix=None) for req in item.requirements
+        ),
+    )
+
+
 def _check(engine: str, env: Mapping[str, str], now: float | None) -> EngineStatus:
     checked_at = time.time() if now is None else now
-    binary = locate(engine, env)
+    if engine == "opencode":
+        binary, desktop = opencode_launcher(env)
+    else:
+        binary, desktop = locate(engine, env), False
     if binary is None:
+        reason = (
+            "OpenCode Desktop has no usable bundled CLI. "
+            "Repair it by reinstalling the Desktop amd64 .deb from "
+            "https://opencode.ai/download"
+            if desktop
+            else f"the {engine} CLI is not installed"
+        )
         return EngineStatus(
             engine=engine,
-            state=NOT_INSTALLED,
-            reason=f"the {engine} CLI is not installed",
+            state=CHECK_FAILED if desktop else NOT_INSTALLED,
+            reason=reason,
             installed=False,
             binary=None,
             version=None,
             signed_in=None,
             connected=False,
             requirements=(
-                Requirement(f"the {engine} CLI", False, INSTALL[engine]),
+                Requirement(
+                    f"the {engine} CLI", False, None if desktop else INSTALL[engine]
+                ),
                 Requirement(SIGN_IN_LABEL[engine], False, None),
             ),
             checked_at=checked_at,
         )
+    target = file_identity(Path(binary)) if engine == "opencode" else None
     run_env = probe_env(engine, env)
     failures: list[str] = []
     version, failure = _version(binary, run_env)
@@ -492,11 +651,12 @@ def _check(engine: str, env: Mapping[str, str], now: float | None) -> EngineStat
         failures.append(failure)
     signed_in: bool | None
     try:
-        signed_in = (
-            _opencode_signed_in(binary, run_env, version)
-            if engine == "opencode"
-            else _SIGNED_IN[engine](binary, run_env)
-        )
+        if engine == "opencode":
+            if not _same_target(env, binary, target):
+                raise ProbeError("OpenCode CLI changed during the check")
+            signed_in = _opencode_signed_in(binary, run_env, version)
+        else:
+            signed_in = _SIGNED_IN[engine](binary, run_env)
     except ProbeError as error:
         signed_in = None
         failures.append(str(error))
@@ -511,7 +671,7 @@ def _check(engine: str, env: Mapping[str, str], now: float | None) -> EngineStat
         signed_in is True,
         _sign_in_fix(engine, binary, env) if signed_in is False else None,
     )
-    return EngineStatus(
+    item = EngineStatus(
         engine=engine,
         state=state,
         reason=reason,
@@ -522,7 +682,11 @@ def _check(engine: str, env: Mapping[str, str], now: float | None) -> EngineStat
         connected=state == CONNECTED,
         requirements=(Requirement(f"the {engine} CLI", True, None), sign_in),
         checked_at=checked_at,
+        opencode_target=target,
     )
+    if target is not None and not _same_target(env, binary, target):
+        return _changed_cli(item)
+    return item
 
 
 def check(engine: str, env: Mapping[str, str] | None = None) -> EngineStatus:
@@ -609,31 +773,71 @@ def save_cache_file(path: Path, value: object, env: Mapping[str, str] | None) ->
     )
 
 
-def cached(env: Mapping[str, str] | None = None) -> dict[str, EngineStatus] | None:
-    """Read the status cache without running any check.
-
-    Args:
-        env: The environment; `None` reads `os.environ`.
-
-    Returns:
-        Each engine's cached status, or `None` when the cache is missing or
-        not valid.
-    """
+def _snapshot(
+    env: Mapping[str, str] | None,
+) -> tuple[dict[str, EngineStatus] | None, object]:
     try:
         path = cache_path(env)
     except OSError, KeyError:
-        return None
+        return None, None
     value = load_cache_file(path)
     if not isinstance(value, dict) or not isinstance(value.get("engines"), dict):
-        return None
-    held = value["engines"]
+        return None, None
     result: dict[str, EngineStatus] = {}
     for engine in ENGINES:
-        item = from_json(held.get(engine))
+        item = from_json(value["engines"].get(engine))
         if item is None or item.engine != engine:
-            return None
+            return None, None
         result[engine] = item
-    return result
+    target = value.get("opencode_target")
+    if isinstance(target, list):
+        result["opencode"] = replace(result["opencode"], opencode_target=target)
+    return result, target
+
+
+def cached(env: Mapping[str, str] | None = None) -> dict[str, EngineStatus] | None:
+    """Read the saved connections without inspecting the current launchers."""
+    return _snapshot(env)[0]
+
+
+def _selection_changed(
+    env: Mapping[str, str],
+    item: EngineStatus,
+    target: object,
+) -> bool:
+    """Compare the saved OpenCode executable with today's selection locally."""
+    desktop, cli = opencode_paths()
+    binary, encountered = _local_launcher(env, item.binary, target)
+    # Legacy connections have no recorded target. Keep the snapshot outside
+    # Desktop unless an alias could have changed what its name selects.
+    if target is None and item.connected and not encountered:
+        return (
+            item.binary == str(cli)
+            or (binary is not None and Path(binary).is_symlink())
+            or (
+                item.binary is not None
+                and item.binary != str(desktop)
+                and Path(item.binary).is_symlink()
+            )
+        )
+    if binary is None:
+        if encountered:
+            return item.installed or item.state != CHECK_FAILED
+        return target is not None or item.state != NOT_INSTALLED
+    return item.binary != binary or file_identity(Path(binary)) != target
+
+
+def preflight_cache(
+    engine: str,
+    env: Mapping[str, str],
+) -> dict[str, EngineStatus] | None:
+    """Require a current OpenCode target only for an OpenCode preflight."""
+    if engine != "opencode":
+        return cached(env)
+    held, target = _snapshot(env)
+    if held and _selection_changed(env, held[engine], target):
+        return None
+    return held
 
 
 def read(
@@ -644,8 +848,9 @@ def read(
 ) -> dict[str, EngineStatus]:
     """Return every engine's status, from the cache unless asked to refresh.
 
-    Without a valid cache, or with `refresh`, every engine is checked and the
-    cache is written. A cache that cannot be written is left as it was.
+    Without a valid cache, or with `refresh`, every engine is checked.
+    A changed OpenCode selection refreshes only its own result. A cache
+    that cannot be written is left as it was.
 
     Args:
         env: The environment; `None` reads `os.environ`.
@@ -656,12 +861,27 @@ def read(
         Each engine's status, keyed by engine, in `ENGINES` order.
     """
     env = _env(env)
-    if not refresh:
-        held = cached(env)
-        if held is not None:
+    held, target = (None, None) if refresh else _snapshot(env)
+    if held is not None:
+        if not _selection_changed(env, held["opencode"], target):
             return held
-    result = _check_all(env, now)
-    payload = {"engines": {name: item.to_json() for name, item in result.items()}}
+        result = {**held, "opencode": _check("opencode", env, now)}
+    else:
+        result = _check_all(env, now)
+    opencode = result["opencode"]
+    if opencode.binary and not _same_target(
+        env, opencode.binary, opencode.opencode_target
+    ):
+        return {**result, "opencode": _changed_cli(opencode)}
+    if held is not None:
+        # A full refresh may have replaced other connections during the probe.
+        latest, latest_target = _snapshot(env)
+        if (latest, latest_target) != (held, target):
+            return {**(latest or held), "opencode": opencode}
+    payload = {
+        "engines": {name: item.to_json() for name, item in result.items()},
+        "opencode_target": opencode.opencode_target,
+    }
     with contextlib.suppress(OSError):
         save_cache_file(cache_path(env), payload, env)
     return result

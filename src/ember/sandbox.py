@@ -1811,7 +1811,7 @@ def _wrap_probe(
         return probe
     read = answers["sandbox.read"]["value"]
     if engine == "opencode":
-        opencode = _which("opencode", env)
+        opencode = status.locate("opencode", env)
         argv = opencode_wrap(
             [PROBE_COMMAND],
             worktree=worktree,

@@ -2122,6 +2122,23 @@ def test_claimed_choice_selects_the_model(
     assert (run.model, run.effort, run.claim) == ("haiku", "low", "run-claim-1")
 
 
+def test_broken_opencode_preflight_has_no_install_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preflight reports Desktop repair even with a cached missing CLI."""
+    environment = {"HOME": str(tmp_path), "PATH": str(tmp_path)}
+    desktop = tmp_path / "opencode"
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(desktop))
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(tmp_path / "opencode-cli"))
+    status.read(environment)
+    desktop.touch(mode=0o755)
+    with pytest.raises(RunError, match="https://opencode.ai/download") as caught:
+        Core(environment)._check_connected("opencode")
+    assert caught.value.code == exits.UNAVAILABLE
+    assert caught.value.variant is None and caught.value.context["fix"] is None
+
+
 def test_disconnected_engine_is_69_before_menu_row(
     tmp_path: Path, env: dict[str, str], repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

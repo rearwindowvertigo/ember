@@ -13,6 +13,7 @@ from pytestqt.qtbot import QtBot
 from ember import choices, cli, db, deps, engines, terminals, tmux, updates
 from ember.app import context as context_module
 from ember.app.context import AppContext
+from ember.app.screens.dependencies import DependencyTile
 from ember.engines import status
 from ember.runs import record
 from ember.runs.core import OrphanClosePreview, OrphanCloseReport
@@ -602,6 +603,80 @@ def _accept(monkeypatch: pytest.MonkeyPatch, accepted: bool) -> list[str]:
 
     monkeypatch.setattr(context_module.RunCommandDialog, "exec", run_dialog)
     return shown
+
+
+@pytest.mark.parametrize("switch", ["before", "confirmation", "queued", "unchanged"])
+def test_opencode_dependency_rechecks_before_launch(
+    env: dict[str, str],
+    tmp_path: Path,
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    switch: str,
+) -> None:
+    """A drawn Run button cannot upgrade a replacement Desktop target."""
+    folder = tmp_path / "launchers"
+    folder.mkdir()
+    env["PATH"] = str(folder)
+    standalone = Path(env["HOME"]) / ".opencode/bin/opencode"
+    standalone.parent.mkdir(parents=True)
+    bundled = tmp_path / "opencode-cli"
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(bundled))
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(tmp_path / "desktop"))
+    for binary in (standalone, bundled):
+        binary.write_text("#!/bin/sh\necho 2.5.1\n")
+        binary.chmod(0o755)
+    launcher = folder / "opencode"
+    launcher.symlink_to(standalone)
+    query = folder / "dpkg-query"
+    query.write_text("#!/bin/sh\nexit 1\n")
+    query.chmod(0o755)
+    specs = tuple(s for s in deps.load_components() if s.id == "opencode")
+    report = deps.read(env, components=specs, fetch=lambda *_: '[{"tag_name":"2.6.3"}]')
+    context = AppContext(env)
+    tile = DependencyTile(report.components[0], context)
+    qtbot.addWidget(tile)
+    assert tile.command is not None
+    tasks = _hold_tasks(context, monkeypatch)
+    started = Mock()
+    refresh = Mock()
+    monkeypatch.setattr(context_module, "_start_detached", started)
+    monkeypatch.setattr(context, "refresh_deps", refresh)
+    errors: list[str] = []
+    context.error.connect(errors.append)
+
+    def redirect() -> None:
+        launcher.unlink()
+        launcher.symlink_to(bundled)
+
+    def confirm(dialog: QDialog) -> int:
+        if switch == "confirmation":
+            redirect()
+        return QDialog.DialogCode.Accepted
+
+    dialog = Mock(side_effect=confirm)
+    monkeypatch.setattr(
+        context_module.RunCommandDialog, "exec", lambda self: dialog(self)
+    )
+    if switch == "before":
+        redirect()
+    tile.command.run_button.click()
+    if switch == "before":
+        dialog.assert_not_called()
+        assert not tasks
+    else:
+        dialog.assert_called_once()
+        if switch == "queued":
+            redirect()
+        work, done, _failed = tasks.pop()
+        done(work())
+    if switch == "unchanged":
+        started.assert_called_once()
+        refresh.assert_not_called()
+        assert not errors
+    else:
+        started.assert_not_called()
+        refresh.assert_called_once_with(check_now=False)
+        assert "Check now" in errors[0]
 
 
 def test_run_command_cancelled_runs_nothing(

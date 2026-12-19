@@ -9,15 +9,16 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QFontMetricsF, QImage
-from PySide6.QtWidgets import QApplication, QLabel, QScrollArea, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QScrollArea, QWidget
 from pytestqt.qtbot import QtBot
 
 from ember import choices, holds, sandbox
+from ember.app import context as context_module
 from ember.app import theme
 from ember.app.context import AppContext
 from ember.app.screens.common import inline, when
@@ -755,6 +756,30 @@ def test_setup_steps_per_state(
     assert any("Claude auth status exited 2" in text for text in texts)
 
 
+def test_broken_opencode_desktop_shows_repair_without_setup(
+    env: dict[str, str],
+    qtbot: QtBot,
+    stubs: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Show the repair reason once and omit runnable setup commands."""
+    desktop = tmp_path / "opencode"
+    desktop.touch(mode=0o755)
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(desktop))
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(tmp_path / "opencode-cli"))
+    stubs["engines"]["opencode"] = status.check(
+        "opencode", {**env, "PATH": str(tmp_path)}
+    )
+    screen, context = _screen(env, qtbot)
+    _shown(screen, context, qtbot)
+    card = screen.cards["opencode"]
+    assert not card.reason_label.isHidden()
+    assert "https://opencode.ai/download" in card.reason_label.text()
+    assert card.setup_widget.isHidden()
+    assert not card.commands
+
+
 def test_signed_in_engine_has_no_setup(
     env: dict[str, str], qtbot: QtBot, stubs: dict[str, Any]
 ) -> None:
@@ -786,6 +811,75 @@ def test_run_goes_through_the_context(
     qtbot.mouseClick(card.commands[0].run_button, Qt.MouseButton.LeftButton)
     assert asked == ["codex login"]
     assert card.again_widget.isHidden() is not accepted
+
+
+@pytest.mark.parametrize("system", [False, True])
+@pytest.mark.parametrize("switch", ["before", "confirmation", "unchanged"])
+def test_opencode_setup_rechecks_displayed_cli(
+    env: dict[str, str],
+    qtbot: QtBot,
+    stubs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    system: bool,
+    switch: str,
+) -> None:
+    """Only dispatch sign-in while the displayed CLI remains the selected target."""
+    folder = tmp_path / "tools"
+    folder.mkdir()
+    env["PATH"] = str(folder)
+    launcher = folder / "opencode"
+    desktop = launcher if system else tmp_path / "desktop"
+    bundled = tmp_path / "opencode-cli"
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(desktop))
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(bundled))
+    if system:
+        query = folder / "dpkg-query"
+        query.write_text('#!/bin/sh\necho "opencode-cli: $2"\n')
+        query.chmod(0o755)
+    else:
+        launcher.symlink_to(tmp_path / "standalone")
+        desktop.touch(mode=0o755)
+    launcher.write_text(
+        '#!/bin/sh\ncase "$1" in --version) echo 2.5.1;;\n'
+        'auth) echo "0 credentials";; esac\n'
+    )
+    launcher.chmod(0o755)
+    stubs["engines"]["opencode"] = status.check("opencode", env)
+    screen, context = _screen(env, qtbot)
+    _shown(screen, context, qtbot)
+    started, refresh = Mock(), Mock()
+    monkeypatch.setattr(context_module, "_start_detached", started)
+    monkeypatch.setattr(context, "refresh_engines", refresh)
+
+    def redirect() -> None:
+        if system:
+            # The launcher path is unchanged but now selects the bundled CLI.
+            bundled.touch(mode=0o755)
+        else:
+            launcher.unlink()
+            launcher.symlink_to(desktop)
+
+    def confirm() -> int:
+        if switch == "confirmation":
+            redirect()
+        return QDialog.DialogCode.Accepted
+
+    dialog = Mock(side_effect=confirm)
+    monkeypatch.setattr(context_module.RunCommandDialog, "exec", dialog)
+    if switch == "before":
+        redirect()
+    card = screen.cards["opencode"]
+    card.commands[0].run_button.click()
+    context.tasks.wait(5000)
+    QApplication.processEvents()
+    assert dialog.call_count == int(switch != "before")
+    if switch == "unchanged":
+        started.assert_called_once()
+        refresh.assert_not_called()
+    else:
+        started.assert_not_called()
+        refresh.assert_called_once()
 
 
 def test_check_now_checks_engines_with_use_and_sandbox_on(

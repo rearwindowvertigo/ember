@@ -681,6 +681,30 @@ def test_skill_does_not_make_newest_summary_incomplete() -> None:
     assert report.counts() == 1
 
 
+def test_opencode_desktop_tile(
+    env: dict[str, str],
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The active CLI path and manual download note have no Run button."""
+    item = replace(
+        _component(
+            "opencode",
+            deps.UPDATE_AVAILABLE,
+            group="apps",
+            label="OpenCode Desktop + CLI (active CLI)",
+            note="Download the .deb from https://opencode.ai/download.",
+        ),
+        active_cli=True,
+        resolved_path="/usr/share/opencode/opencode-cli",
+    )
+    widget, _context, _calls = _screen(env, qtbot, monkeypatch, _report(item))
+    tile = widget.tiles["opencode"]
+    assert tile.resolved_path.isVisible()
+    assert tile.note is not None and tile.note.text() == item.note
+    assert tile.command is None
+
+
 @pytest.mark.parametrize(
     ("command", "kind", "path", "shown"),
     [

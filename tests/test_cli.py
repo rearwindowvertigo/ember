@@ -644,6 +644,28 @@ def test_engines_text(env: dict[str, str], capsys: pytest.CaptureFixture[str]) -
     assert lines[4].startswith("claude: not installed: ")
 
 
+def test_engines_broken_desktop_guidance(
+    env: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Show manual repair in text and cached JSON without an installer."""
+    desktop = Path(env["PATH"]) / "opencode"
+    _stub(env, "opencode", "exit 1")
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(desktop))
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(tmp_path / "missing-cli"))
+    code, out, err = _engines([], env, capsys)
+    assert code == 0 and not err
+    assert "opencode: check failed: OpenCode Desktop" in out
+    assert "https://opencode.ai/download" in out
+    assert status.INSTALL["opencode"] not in out
+    _, out, _ = _engines(["--json"], env, capsys)
+    item = json.loads(out)["opencode"]
+    assert "Repair" in item["reason"]
+    assert all(req["fix"] is None for req in item["requirements"])
+
+
 def test_engines_reads_cache_until_refresh(
     env: dict[str, str], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -790,7 +812,9 @@ class _DepsFetch:
 
 
 @pytest.fixture
-def deps_fetch(monkeypatch: pytest.MonkeyPatch) -> _DepsFetch:
+def deps_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _DepsFetch:
+    monkeypatch.setattr(status, "_OPENCODE_DESKTOP", str(tmp_path / "desktop/opencode"))
+    monkeypatch.setattr(status, "_OPENCODE_CLI", str(tmp_path / "desktop/opencode-cli"))
     fetch = _DepsFetch()
     monkeypatch.setattr(deps, "fetch_text", fetch)
     return fetch
@@ -896,6 +920,39 @@ def test_deps_json_and_refresh(
     capsys.readouterr()
     assert deps_fetch.calls.count(codex) == 2
     assert deps_fetch.calls.count(updates.PACKAGES_URL) == 2
+
+
+def test_deps_desktop_guidance(
+    env: dict[str, str],
+    capsys: pytest.CaptureFixture[str],
+    deps_fetch: _DepsFetch,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expose the active Desktop CLI and repair note without a command."""
+    desktop, binary = status.opencode_paths()
+    desktop.parent.mkdir()
+    desktop.write_text("#!/bin/sh\nexit 1\n")
+    desktop.chmod(0o755)
+    (Path(env["PATH"]) / "opencode").symlink_to(desktop)
+    _stub(
+        env,
+        "dpkg-query",
+        'case "$1" in\n-W) printf "installed\\t2.6.3\\tamd64";;\n'
+        '-S) echo "opencode: $2";;\nesac\n',
+    )
+    specs = tuple(spec for spec in deps.load_components() if spec.id == "opencode")
+    monkeypatch.setattr(deps, "load_components", lambda: specs)
+    assert main(["deps"], env=env) == 0
+    text = capsys.readouterr().out
+    assert "OpenCode Desktop + CLI: check failed" in text
+    assert "Repair" in text and "https://opencode.ai/download" in text
+    assert "  install:" not in text and "  update:" not in text
+    binary.write_text("#!/bin/sh\necho 2.6.3\n")
+    binary.chmod(0o755)
+    assert main(["deps", "--json"], env=env) == 0
+    (row,) = json.loads(capsys.readouterr().out)["components"]
+    assert row["active_cli"] and row["resolved_path"] == str(binary)
+    assert row["command"] is row["command_kind"] is None
 
 
 def test_deps_invalid_component_list_exits_70(

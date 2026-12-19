@@ -581,7 +581,14 @@ class AppContext(QObject):
 
         self.tasks.run(close, closed, refused)
 
-    def run_command(self, parent: QWidget, command: str) -> bool:
+    def run_command(
+        self,
+        parent: QWidget,
+        command: str,
+        *,
+        dependency: dependencies.Component | None = None,
+        setup: status.EngineStatus | None = None,
+    ) -> bool:
         """Ask before running a command in the owner's terminal (design J5).
 
         On Run in terminal the command starts detached in a new window of
@@ -590,10 +597,36 @@ class AppContext(QObject):
         Args:
             parent: The dialog's parent.
             command: The shell command.
+            dependency: The displayed OpenCode row to revalidate before launch.
+            setup: The OpenCode check that supplied a setup command.
 
         Returns:
             True when the owner chose Run in terminal.
         """
+
+        def current() -> bool:
+            if setup is not None:
+                return status.setup_current(setup, command, self.env)
+            return dependency is None or (
+                dependency.command == command
+                and dependencies.command_current(dependency, self.env)
+            )
+
+        def changed() -> None:
+            if setup is not None:
+                self.error.emit(
+                    "OpenCode changed. Check the Engines screen and try again."
+                )
+                self.refresh_engines()
+                return
+            self.error.emit(
+                "OpenCode changed. Use Check now in Dependencies and try again."
+            )
+            self.refresh_deps(check_now=False)
+
+        if not current():
+            changed()
+            return False
         dialog = RunCommandDialog(command, parent)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         dialog.deleteLater()
@@ -602,8 +635,12 @@ class AppContext(QObject):
         terminal = str(self.setting("terminal") or terminals.KNOWN[0].prefix)
         env = self.env
 
-        def start() -> None:
-            _start_detached(terminals.command_argv(terminal, command), env)
+        def start() -> bool:
+            argv = terminals.command_argv(terminal, command)
+            if not current():
+                return False
+            _start_detached(argv, env)
+            return True
 
         def failed(error: Exception) -> None:
             self.error.emit(
@@ -611,7 +648,7 @@ class AppContext(QObject):
                 "Pick another terminal in Settings."
             )
 
-        self.tasks.run(start, lambda _result: None, failed)
+        self.tasks.run(start, lambda started: None if started else changed(), failed)
         return True
 
     def open_run_terminal(

@@ -208,11 +208,7 @@ class DependencyTile(widgets.Card):
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         layout.addWidget(self.resolved_path)
-        self.resolved_path.setVisible(
-            item.resolved_path is not None
-            and item.command is not None
-            and item.command_kind == "update"
-        )
+        self.resolved_path.setVisible(item.show_path)
         self.command: widgets.CommandLine | None = None
         self.note: QLabel | None = None
         if item.command is not None:
@@ -221,11 +217,17 @@ class DependencyTile(widgets.Card):
             layout.addWidget(self.command)
         if item.note:
             self.note = label(item.note, "secondary")
+            self.note.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
             layout.addWidget(self.note)
         layout.addStretch(1)
 
     def _run(self, command: str) -> None:
-        self.context.run_command(self, command)
+        if self.item.id == "opencode":
+            self.context.run_command(self, command, dependency=self.item)
+        else:
+            self.context.run_command(self, command)
 
 
 class DependenciesScreen(QWidget):

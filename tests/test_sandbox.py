@@ -1394,6 +1394,25 @@ def test_check_opencode(env: dict[str, str]) -> None:
     assert result.bwrap_version == "0.11.1"
 
 
+def test_check_opencode_uses_desktop_cli_folder(
+    env: dict[str, str],
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sandbox probe keeps the same binary folder as the driver."""
+    _tool(_bin(env), "bwrap")
+    desktop = _tool(_bin(env), "opencode")
+    folder = home / "bundle"
+    folder.mkdir()
+    cli = _tool(folder, "opencode-cli")
+    monkeypatch.setattr(sandbox.status, "_OPENCODE_DESKTOP", str(desktop))
+    monkeypatch.setattr(sandbox.status, "_OPENCODE_CLI", str(cli))
+    run = FakeRun()
+    assert sandbox.check("opencode", env, run=run).ok
+    ((argv, _kwargs),) = run.probes()
+    assert (str(folder),) * 2 in _pairs(argv, "--ro-bind")
+
+
 def test_check_claude(env: dict[str, str], home: Path) -> None:
     bwrap = _tool(_bin(env), "bwrap")
     (home / ".claude").mkdir()

@@ -19,6 +19,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from decimal import Decimal
+from functools import partial
 from math import ceil
 from typing import TYPE_CHECKING, Any
 
@@ -500,7 +501,11 @@ class _EngineCard(Card):
             self.cause_area.addWidget(self.cause_alert)
 
     def _draw_setup(self, engine_status: status.EngineStatus | None) -> None:
-        key = None if engine_status is None else engine_status.to_json()
+        key = (
+            None
+            if engine_status is None
+            else (engine_status, engine_status.opencode_target)
+        )
         if key == self._setup_key:
             return
         self._setup_key = key
@@ -511,9 +516,15 @@ class _EngineCard(Card):
             if engine_status is None or engine_status.connected
             else [item for item in engine_status.requirements if not item.met]
         )
-        if engine_status is None or not unmet:
-            # A failed check whose requirements are all met (only the
-            # version could not be read) shows its reason above, not here.
+        if (
+            engine_status is None
+            or not unmet
+            or (
+                engine_status.state == status.CHECK_FAILED
+                and not engine_status.installed
+            )
+        ):
+            # A broken Desktop bundle already shows its repair guidance above.
             self.setup_widget.hide()
             return
         heading = QLabel("Setup")
@@ -526,13 +537,10 @@ class _EngineCard(Card):
                 self.setup_area.addWidget(label(sentence(reason), "secondary"))
                 continue
             line = CommandLine(requirement.fix)
-            line.run_requested.connect(self._run)
+            line.run_requested.connect(partial(self.owner.run_command, engine_status))
             self.setup_area.addWidget(line)
             self.commands.append(line)
         self.setup_widget.show()
-
-    def _run(self, command: str) -> None:
-        self.owner.run_command(self.engine, command)
 
     def focus_order(self) -> list[QWidget]:
         """Return the card's controls in reading order."""
@@ -1695,15 +1703,14 @@ class EnginesScreen(QWidget):
             with contextlib.suppress(RuntimeError):
                 self.panel.sync_speeds()
 
-    def run_command(self, engine: str, command: str) -> None:
-        """Ask to run a setup command; on Run in terminal, ask to check again.
-
-        Args:
-            engine: The card's engine.
-            command: The command.
-        """
-        if self.context.run_command(self, command):
-            self.cards[engine].show_check_again(True)
+    def run_command(self, item: status.EngineStatus, command: str) -> None:
+        """Ask to run a setup command from the displayed engine check."""
+        if item.engine == "opencode":
+            accepted = self.context.run_command(self, command, setup=item)
+        else:
+            accepted = self.context.run_command(self, command)
+        if accepted:
+            self.cards[item.engine].show_check_again(True)
 
     def toggle_models(self, engine: str) -> None:
         """Open an engine's model list below the cards, or close it.
