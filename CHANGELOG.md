@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.2](https://github.com/rearwindowvertigo/ember/compare/v0.41.1...v0.41.2) (2026-12-19)
+
+
+### Fixed
+
+* **deps:** identify OpenCode Desktop and guide bundle updates ([ec3bbae](https://github.com/rearwindowvertigo/ember/commit/ec3bbae1ffc409cff5dc9397fec076aa0e2ed41e))
+
 ## [0.41.1](https://github.com/rearwindowvertigo/ember/compare/v0.41.0...v0.41.1) (2026-12-17)
 
 
