@@ -3,13 +3,14 @@ import threading
 import time
 from collections.abc import Collection
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 from pytestqt.qtbot import QtBot
 
-from ember import deps
+from ember import deps, opencode_download
 from ember.app import theme
 from ember.app.context import AppContext
 from ember.app.screens import dependencies as screen_module
@@ -126,7 +127,7 @@ def _screen(
     context = AppContext(env)
     calls = _Calls()
     monkeypatch.setattr(
-        context, "refresh_deps", lambda check_now: calls.refresh.append(check_now)
+        context, "refresh_deps", lambda check_now, **_: calls.refresh.append(check_now)
     )
 
     def run_command(_parent: QWidget, command: str) -> bool:
@@ -758,3 +759,272 @@ def test_screen_fits_width(
         if child.isVisible():
             left = child.mapTo(screen, child.rect().topLeft()).x()
             assert 0 <= left <= left + child.width() <= width
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "success",
+        "late",
+        "decline",
+        "cancel",
+        "failure",
+        "stale",
+        "superseded",
+        "restored",
+        "restored_hidden",
+    ],
+)
+def test_desktop_download(
+    env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, result: str
+) -> None:
+    item = replace(
+        _component(
+            "opencode-desktop",
+            deps.UPDATE_AVAILABLE,
+            group="apps",
+            label="OpenCode Desktop + CLI",
+            installed="2.6.3",
+            newest="2.6.4",
+            note="Download the .deb from https://opencode.ai/download.",
+        ),
+        download_available=True,
+    )
+    active = _component("opencode", deps.UPDATE_AVAILABLE, command="opencode upgrade")
+    report = _report(active, item)
+    offer = opencode_download.Offer("2.6.3", "2.6.4", 161131556, "c" * 64)
+    started = threading.Event()
+    finish = threading.Event()
+    events: list[str] = []
+    gui = threading.get_ident()
+    path = Path(env["HOME"]) / "verified package.deb"
+
+    def prepare(
+        row: deps.Component, environment: dict[str, str], cancel: threading.Event
+    ) -> opencode_download.Offer:
+        assert threading.get_ident() != gui
+        assert row == item and environment == env and not cancel.is_set()
+        events.append("prepare")
+        return offer
+
+    def confirm(dialog: screen_module.DownloadDialog) -> int:
+        assert threading.get_ident() == gui
+        text = " ".join(label.text() for label in dialog.findChildren(QLabel))
+        assert all(
+            value in text
+            for value in (offer.url, "2.6.3", "2.6.4", "161,131,556", offer.sha256)
+        )
+        assert [
+            b.text() for b in dialog.findChildren(QPushButton) if b.isDefault()
+        ] == ["Cancel"]
+        events.append("confirm")
+        if result == "stale":
+            widget.draw(_report(active, replace(item, newest="2.6.5")))
+        return int(result != "decline")
+
+    def download(
+        row: deps.Component,
+        confirmed: opencode_download.Offer,
+        environment: dict[str, str],
+        cancel: threading.Event,
+    ) -> Path:
+        assert threading.get_ident() != gui
+        assert row == item and confirmed == offer and environment == env
+        events.append("download")
+        started.set()
+        assert finish.wait(5)
+        if cancel.is_set():
+            raise deps.ReadError("cancelled")
+        if result == "failure":
+            raise deps.ReadError("SHA-256 mismatch")
+        return path
+
+    monkeypatch.setattr(opencode_download, "prepare", prepare)
+    monkeypatch.setattr(opencode_download, "download", download)
+    monkeypatch.setattr(screen_module.DownloadDialog, "exec", confirm)
+    widget, context, calls = _screen(env, qtbot, monkeypatch, report)
+    assert not events and widget.tiles[active.id].download is None
+    button = widget.tiles[item.id].download
+    assert button is not None and widget.tiles[item.id].command is None
+    button.click()
+    assert not button.isEnabled()
+    if result not in ("decline", "stale"):
+        try:
+            qtbot.waitUntil(started.is_set)
+            context.deps_changed.emit(report)
+            button = widget.tiles[item.id].download
+            assert button is not None and not button.isEnabled()
+            button.click()
+            assert widget.cancel_download.isVisible()
+            if result == "cancel":
+                widget.cancel_download.click()
+            if result in ("restored", "restored_hidden"):
+                if result == "restored_hidden":
+                    widget.hide()
+                    context._deps = _report()
+                else:
+                    failed = replace(
+                        item,
+                        status=deps.CHECK_FAILED,
+                        newest=None,
+                        download_available=False,
+                    )
+                    context._deps = _report(active, failed)
+                context.deps_changed.emit(context._deps)
+                context._deps = report
+                context.deps_changed.emit(report)
+            if result == "superseded":
+                widget.hide()
+                context._deps = _report(active, replace(item, newest="2.6.5"))
+                context.deps_changed.emit(context._deps)
+        finally:
+            finish.set()
+        if result == "late":
+            # The worker returned its published path. Qt has not delivered it yet.
+            assert context.tasks.wait(5000)
+            assert widget.cancel_download.isEnabled()
+            widget.cancel_download.click()
+    qtbot.waitUntil(lambda: context.tasks.pending() == 0)
+    assert events == ["prepare", "confirm"] + (
+        [] if result in ("decline", "stale") else ["download"]
+    )
+    if result == "restored_hidden":
+        assert widget.download_path.text() == str(path)
+        widget.show()
+        widget.shown()
+    button = widget.tiles[item.id].download
+    assert button is not None and button.isEnabled()
+    assert not widget.cancel_download.isVisible()
+    assert not calls.commands and not calls.refresh
+    if result == "superseded":
+        widget.show()
+        widget.shown()
+        assert "changed" in widget.download_status.text()
+        assert not widget.download_path.text()
+        return
+    context.deps_changed.emit(report)
+    completed = result in ("success", "late", "restored", "restored_hidden")
+    assert widget.download_path.isVisible() == completed
+    message = widget.download_status.text()
+    if completed:
+        assert "downloaded and verified" in message
+        assert "matches GitHub metadata" in message and "manually" in message
+        assert widget.download_path.text() == str(path)
+        widget.download_path.selectAll()
+        assert widget.download_path.selectedText() == str(path)
+    elif result == "failure":
+        assert "SHA-256 mismatch" in message
+    elif result == "stale":
+        assert "changed" in message
+    else:
+        assert "cancelled" in message
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_stale_offer_forces_only_next_explicit_check(
+    env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, mixed: bool
+) -> None:
+    desktop = replace(
+        _component(
+            "opencode-desktop" if mixed else "opencode",
+            deps.UPDATE_AVAILABLE,
+            installed="2.6.3",
+            newest="2.6.4",
+        ),
+        download_available=True,
+    )
+    report = (
+        _report(_component("opencode", deps.CURRENT), desktop)
+        if mixed
+        else _report(desktop)
+    )
+    context = AppContext(env)
+    context._deps = report
+    widget = DependenciesScreen(context)
+    qtbot.addWidget(widget)
+    widget.show()
+    widget.shown()
+    reads: list[tuple[str, tuple[str, ...]]] = []
+
+    def prepare(*_args: object) -> None:
+        raise opencode_download.StaleOffer()
+
+    def read(
+        _env: object, *, newest: str, force_newest: tuple[str, ...], **_kwargs: object
+    ) -> deps.DepsReport:
+        reads.append((newest, force_newest))
+        return report
+
+    monkeypatch.setattr(opencode_download, "prepare", prepare)
+    monkeypatch.setattr(deps, "read", read)
+    button = widget.tiles[desktop.id].download
+    assert button is not None
+    button.click()
+    qtbot.waitUntil(lambda: context.tasks.pending() == 0)
+    assert "Check now" in widget.download_status.text()
+    assert not reads
+    for live in (False, True):
+        with qtbot.waitSignal(context.deps_changed):
+            context.refresh_deps(check_now=live)
+    for _ in range(2):
+        with qtbot.waitSignal(context.deps_changed):
+            widget.check_button.click()
+    assert reads == [("never", ()), ("due", ()), ("due", ("opencode",)), ("due", ())]
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+@pytest.mark.parametrize("change", ["installed", "newer", "different", "empty"])
+def test_verified_guidance_follows_report(
+    env: dict[str, str],
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    hidden: bool,
+    change: str,
+) -> None:
+    item = replace(
+        _component(
+            "opencode", deps.UPDATE_AVAILABLE, installed="2.6.3", newest="2.6.4"
+        ),
+        download_available=True,
+    )
+    path = tmp_path / "verified.deb"
+    path.write_bytes(b"verified")
+    offer = opencode_download.Offer("2.6.3", "2.6.4", 8, "c" * 64)
+    monkeypatch.setattr(opencode_download, "prepare", lambda *_: offer)
+    monkeypatch.setattr(opencode_download, "download", lambda *_: path)
+    monkeypatch.setattr(screen_module.DownloadDialog, "exec", lambda _: 1)
+    widget, context, _ = _screen(env, qtbot, monkeypatch, _report(item))
+    button = widget.tiles[item.id].download
+    assert button is not None
+    button.click()
+    qtbot.waitUntil(widget.download_path.isVisible)
+    if hidden:
+        widget.hide()
+    context._deps = _report(SAMPLE[0], replace(item, id="opencode-desktop"))
+    context.deps_changed.emit(context._deps)
+    assert widget.download_path.text() == str(path)
+    assert "Install" in widget.download_status.text()
+    if change == "empty":
+        report = _report()
+    elif change == "different":
+        report = _report(replace(item, newest="2.6.5"))
+    else:
+        version = "2.6.4" if change == "installed" else "2.7.0"
+        report = _report(
+            replace(
+                item,
+                installed=version,
+                newest=version,
+                status=deps.CURRENT,
+                download_available=False,
+            )
+        )
+    context._deps = report
+    context.deps_changed.emit(report)
+    assert not widget.download_path.text() and not widget.download_status.text()
+    widget.show()
+    widget.shown()
+    assert not widget.download_path.isVisible()
+    assert not widget.download_status.isVisible()
+    assert path.read_bytes() == b"verified"

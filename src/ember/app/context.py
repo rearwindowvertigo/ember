@@ -126,6 +126,7 @@ class AppContext(QObject):
         self._deps_busy = False
         self._deps_queued: bool | None = None
         self._deps_reading_settings = False
+        self._force_opencode = False
         self._updates_on = False
         self._updates_disabled = Event()
         self.settings_changed.connect(self._track_update_setting)
@@ -427,14 +428,18 @@ class AppContext(QObject):
             self._updates_disabled = Event()
             self._updates_on = enabled
 
-    def refresh_deps(self, check_now: bool) -> None:
+    def refresh_deps(self, check_now: bool, *, force_opencode: bool = False) -> None:
         """Read the dependency report in a task and emit `deps_changed`.
 
         Args:
             check_now: Read installed versions and newest versions when due.
                 Re-read the standing settings before checking Ember. Otherwise
                 show the cached reads only.
+            force_opencode: On a live check, refresh the shared OpenCode release
+                after a stale Desktop offer, even if the cached version is fresh.
         """
+        if check_now and force_opencode:
+            self._force_opencode = True
         if self._deps_busy:
             # A full check still reading settings can serve this request too.
             if not self._deps_reading_settings:
@@ -458,6 +463,10 @@ class AppContext(QObject):
         enabled = settings_current and self.updates_enabled()
         disabled = self._updates_disabled
         check_ember = enabled and check_now
+        # Consume the request when the live read starts, including queued reads.
+        force_opencode = check_now and self._force_opencode
+        if force_opencode:
+            self._force_opencode = False
         previous = self._settings
         turned_off: dict[str, Any] | None = None
 
@@ -481,12 +490,15 @@ class AppContext(QObject):
 
         def read() -> dependencies.DepsReport:
             include_ember = enabled and not disabled.is_set()
+            forced = ("ember",) if check_ember and include_ember else ()
+            if force_opencode:
+                forced += ("opencode",)
             return dependencies.read(
                 env,
                 installed=check_now,
                 newest="due" if check_now else "never",
                 exclude=() if include_ember else ("ember",),
-                force_newest=("ember",) if check_ember and include_ember else (),
+                force_newest=forced,
                 fetch=fetch,
             )
 

@@ -226,6 +226,9 @@ class Component:
     active_cli: bool | None = None
     """Whether this OpenCode installation supplies the selected CLI."""
 
+    download_available: bool = False
+    """Whether Dependencies can request an OpenCode Desktop download."""
+
     opencode_selection: _OpenCodeSelection | None = dataclasses.field(
         default=None, repr=False, compare=False
     )
@@ -258,6 +261,7 @@ class Component:
             "note": self.note,
             "resolved_path": self.resolved_path,
             **({"active_cli": self.active_cli} if self.active_cli is not None else {}),
+            **({"download_available": True} if self.download_available else {}),
             "method": None if self.method is None else self.method.to_json(),
             **(
                 {"link_state": self.link_state}
@@ -1467,6 +1471,8 @@ def _engine_update(
 _DESKTOP_ID = "opencode-desktop"
 _DESKTOP_DOWNLOAD = "OpenCode Desktop amd64 .deb from https://opencode.ai/download"
 _DESKTOP_OWNERS = ("opencode", "opencode:amd64")
+_NUMBER = r"(?:0|[1-9][0-9]*)"
+DESKTOP_VERSION = re.compile(rf"{_NUMBER}\.{_NUMBER}\.{_NUMBER}")
 
 
 def _desktop_install(spec: Spec, options: _Options) -> _Installed | None:
@@ -1516,6 +1522,21 @@ def _desktop_install(spec: Spec, options: _Options) -> _Installed | None:
         except ReadError as exc:
             error = str(exc)
     return _Installed(match[1], False, error, options.now)
+
+
+def desktop_version(env: Mapping[str, str]) -> str:
+    """Probe only the installed Desktop bundle for a download request."""
+    spec = next(item for item in load_components() if item.id == "opencode")
+    options = _Options(env, True, "never", time.time(), fetch_text, TIMEOUT, ())
+    files = [status.file_identity(path) for path in status.opencode_paths()]
+    found = _desktop_install(spec, options)
+    if not found or not found.version:
+        raise ReadError("Cannot verify the installed opencode amd64 package.")
+    if found.error:
+        raise ReadError(found.error)
+    if files != [status.file_identity(path) for path in status.opencode_paths()]:
+        raise ReadError("OpenCode Desktop changed during the check.")
+    return found.version
 
 
 @dataclass(frozen=True)
@@ -1641,6 +1662,10 @@ def _desktop_row(outcome: _Outcome, active: bool) -> _Outcome:
         command=None,
         command_kind=None,
         note=f"{action} the {_DESKTOP_DOWNLOAD}.",
+        download_available=(
+            outcome.component.status == UPDATE_AVAILABLE
+            and DESKTOP_VERSION.fullmatch(outcome.component.newest or "") is not None
+        ),
     )
     return replace(outcome, component=row)
 

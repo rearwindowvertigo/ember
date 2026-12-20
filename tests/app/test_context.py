@@ -496,6 +496,35 @@ def test_refresh_deps(
     assert seen == [(installed, newest)]
 
 
+@pytest.mark.parametrize("phase", ["cached", "settings", "live"])
+def test_opencode_refresh_survives_queued_checks(
+    env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    context = _ready(env, qtbot)
+    tasks = _hold_tasks(context, monkeypatch)
+    read = Mock(return_value=deps.DepsReport((), {}, {}))
+    monkeypatch.setattr(deps, "read", read)
+
+    def deliver() -> None:
+        work, done, _ = tasks.pop(0)
+        done(work())
+
+    context.refresh_deps(check_now=phase != "cached")
+    if phase == "live":
+        deliver()  # Settings have been read and the first live read is in flight.
+    context.refresh_deps(check_now=True, force_opencode=True)
+    context.refresh_deps(check_now=False)
+    while tasks:
+        deliver()
+    context.refresh_deps(check_now=True)
+    while tasks:
+        deliver()
+    first = {"cached": [()], "settings": [], "live": [("ember",)]}
+    assert [call.kwargs["force_newest"] for call in read.call_args_list] == (
+        first[phase] + [("ember", "opencode"), ("ember",)]
+    )
+
+
 def test_deps_skip_ember_before_the_first_snapshot_and_while_disabled(
     env: dict[str, str],
     qtbot: QtBot,
