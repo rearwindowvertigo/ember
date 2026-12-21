@@ -145,7 +145,7 @@ def test_package_tools_outside_path(
     original = env.copy()
     replies.extend([_metadata(), _metadata(), Response(BODY), _metadata()])
     offer = desktop.prepare(ITEM, env, Event())
-    path = desktop.download(ITEM, offer, env, Event())
+    path = desktop.download(ITEM, offer, env, Event()).path
     assert path.read_bytes() == BODY
     assert (tmp_path / "inspected").exists() and env == original
 
@@ -183,7 +183,7 @@ def test_confirm_then_verify_and_publish(
             _metadata(),
         ]
     )
-    path = desktop.download(ITEM, offer, env, Event())
+    path = desktop.download(ITEM, offer, env, Event()).path
     assert not replies and path.read_bytes() == BODY
     assert path.name == FILENAME and path.parent.parent == _folder(env)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -386,3 +386,106 @@ def test_bad_release_response(
     with pytest.raises(deps.ReadError):
         desktop.prepare(ITEM, env, Event())
     assert not _folder(env).exists()
+
+
+@pytest.fixture
+def saved(env: dict[str, str], replies: list[Response]) -> desktop.Verified:
+    replies.extend([_metadata(), Response(BODY), _metadata()])
+    return desktop.download(ITEM, OFFER, env, Event())
+
+
+def test_snapshot_is_a_separate_private_copy(
+    env: dict[str, str], replies: list[Response], saved: desktop.Verified
+) -> None:
+    replies.append(_metadata())
+    package = desktop.snapshot(ITEM, saved, env, Event())
+    assert package.path.read_bytes() == BODY
+    assert not package.path.samefile(saved.path)
+    assert stat.S_IMODE(package.path.stat().st_mode) == 0o600
+    assert package.path.suffix == ".deb"
+    desktop.recheck(package, env)
+    env["INSTALLED"] = OFFER.version
+    with pytest.raises(desktop.StaleOffer):
+        desktop.recheck(package, env)
+    assert saved.path.read_bytes() == BODY
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "replaced",
+        "symlink",
+        "folder",
+        "link",
+        "mode",
+        "public",
+        "digest",
+        "size",
+        "version",
+        "package",
+        "arch",
+        "new_digest",
+        "installed",
+        "missing",
+    ],
+)
+def test_refuse_changed_download(
+    env: dict[str, str],
+    replies: list[Response],
+    saved: desktop.Verified,
+    change: str,
+) -> None:
+    path = saved.path
+    other = path.with_suffix(".original")
+    metadata = _metadata()
+    if change in ("replaced", "symlink"):
+        path.rename(other)
+        if change == "replaced":
+            path.write_bytes(BODY)
+            path.chmod(0o600)
+        else:
+            path.symlink_to(other)
+    elif change == "folder":
+        directory = path.parent.rename(path.parent.with_suffix(".original"))
+        path.parent.symlink_to(directory)
+    elif change == "link":
+        other.hardlink_to(path)
+    elif change == "mode":
+        path.chmod(0o644)
+    elif change == "public":
+        path.parent.chmod(0o755)
+    elif change in ("digest", "size"):
+        path.write_bytes(b"x" * (len(BODY) + int(change == "size")))
+        saved = replace(saved, written=path.stat())
+    elif change == "new_digest":
+        metadata = _metadata(digest="sha256:" + "f" * 64)
+    elif change == "missing":
+        path.unlink()
+    else:
+        env[change.upper()] = "2.7.0"
+    replies.append(metadata)
+    with pytest.raises((deps.ReadError, OSError)):
+        desktop.snapshot(ITEM, saved, env, Event())
+    assert not list(_folder(env).glob("install-*"))
+
+
+@pytest.mark.parametrize("change", ["replaced", "edited", "symlink", "identity"])
+def test_refuse_changed_snapshot(
+    env: dict[str, str], replies: list[Response], saved: desktop.Verified, change: str
+) -> None:
+    replies.append(_metadata())
+    package = desktop.snapshot(ITEM, saved, env, Event())
+    if change == "identity":
+        env["PACKAGE"] = "other"
+    elif change == "edited":
+        package.path.write_bytes(b"modified")
+    else:
+        package.path.unlink()
+        if change == "symlink":
+            package.path.symlink_to(saved.path)
+        else:
+            package.path.write_bytes(BODY)
+            package.path.chmod(0o600)
+    with pytest.raises(deps.ReadError):
+        desktop.recheck(package, env)
+    assert saved.path.read_bytes() == BODY

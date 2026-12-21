@@ -4,13 +4,12 @@ One tile per component of the last dependency report, in three groups:
 Engines and apps, System tools, Ember's libraries. Each tile shows the
 component's status, its installed and newest versions, and the update or
 install command when there is one, which runs only after the Run this
-command? dialog. OpenCode Desktop downloads have a separate confirmation.
+command? dialog. OpenCode Desktop downloads and installs each require confirmation.
 Opening the screen shows the last report. Check now reads installed versions,
 newest versions when due and the OpenCode release after a stale offer.
 """
 
 from functools import partial
-from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 
@@ -26,7 +25,8 @@ from PySide6.QtWidgets import (
 )
 
 from ember import deps, opencode_download
-from ember.app import icons, theme, widgets
+from ember.app import icons, theme, updater, widgets
+from ember.app.opencode_install import DesktopInstall
 from ember.app.screens.common import (
     SCREEN_MARGIN,
     SCREEN_SPACING,
@@ -181,13 +181,15 @@ def versions_line(item: deps.Component) -> str:
     return f"Installed {item.installed or NOT_READ} · {newest_label} {newest}"
 
 
-class DownloadDialog(QDialog):
+class _PackageDialog(QDialog):
     """Confirm the freshly checked OpenCode Desktop release."""
 
-    def __init__(self, offer: opencode_download.Offer, parent: QWidget) -> None:
+    def __init__(
+        self, offer: opencode_download.Offer, parent: QWidget, action: str, advice: str
+    ) -> None:
         """Show the package source and verification details."""
         super().__init__(parent)
-        self.setWindowTitle("Download OpenCode Desktop + CLI?")
+        self.setWindowTitle(f"{action} OpenCode Desktop + CLI?")
         body = QVBoxLayout(self)
         body.setContentsMargins(24, 24, 24, 24)
         body.setSpacing(16)
@@ -195,26 +197,54 @@ class DownloadDialog(QDialog):
         title.setFont(theme.font("title"))
         body.addWidget(title)
         details = label(
-            f"GitHub release\n{offer.url}\n\nSize   {offer.size:,} bytes\n"
+            f"Official GitHub release\n{offer.url}\n\nSize   {offer.size:,} bytes\n"
             f"SHA-256\n{offer.sha256}"
         )
         details.setTextFormat(Qt.TextFormat.PlainText)
         details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         body.addWidget(details)
-        body.addWidget(
-            label("Ember will download and verify the package. Installation is manual.")
-        )
+        body.addWidget(label(advice))
         row = QHBoxLayout()
         row.addStretch()
         cancel = widgets.button("Cancel")
         cancel.clicked.connect(self.reject)
-        confirm = widgets.button("Download", "primary")
+        confirm = widgets.button(action, "primary")
         confirm.clicked.connect(self.accept)
         row.addWidget(cancel)
         row.addWidget(confirm)
         body.addLayout(row)
         cancel.setDefault(True)
         cancel.setFocus()
+
+
+class DownloadDialog(_PackageDialog):
+    """Request permission to download only."""
+
+    def __init__(self, offer: opencode_download.Offer, parent: QWidget) -> None:
+        """Show the download action."""
+        super().__init__(
+            offer,
+            parent,
+            "Download",
+            "Ember will download and verify the package. Installation is separate.",
+        )
+
+
+class InstallDialog(_PackageDialog):
+    """Request permission for one local package installation."""
+
+    def __init__(self, offer: opencode_download.Offer, parent: QWidget) -> None:
+        """Explain local package trust and system authorization."""
+        super().__init__(
+            offer,
+            parent,
+            "Install",
+            "Save your work and quit OpenCode Desktop before installing. "
+            "Restart Desktop yourself after the update.\n\n"
+            "This local .deb is not authenticated by apt. Its SHA-256 matches "
+            "GitHub metadata. Install only if you trust this source. "
+            "PackageKit may ask for system authentication through Polkit.",
+        )
 
 
 class DependencyTile(widgets.Card):
@@ -339,6 +369,9 @@ class DependenciesScreen(QWidget):
         self._offer_matches = False
         self._stale_offer = False
         self._stopping = False
+        self._verified: opencode_download.Verified | None = None
+        self._install: DesktopInstall | None = None
+        self._transport = updater.QtPackageKit(self)
         self.download_status = label()
         self.download_status.setTextFormat(Qt.TextFormat.PlainText)
         self.download_status.hide()
@@ -348,6 +381,10 @@ class DependenciesScreen(QWidget):
         row = QHBoxLayout()
         row.addWidget(self.download_status, 1)
         row.addWidget(self.cancel_download)
+        self.install_button = widgets.button("Install verified update…")
+        self.install_button.clicked.connect(self._install_verified)
+        self.install_button.hide()
+        row.addWidget(self.install_button)
         fixed.addLayout(row)
         self.download_path = QLineEdit()
         self.download_path.setReadOnly(True)
@@ -455,6 +492,8 @@ class DependenciesScreen(QWidget):
     def stop_download(self) -> None:
         """Cancel pending work before shutdown delivers queued task results."""
         self._stopping = True
+        if self._install is not None:
+            self._install.stop()
         if self._cancel is not None:
             self._cancel.set()
 
@@ -464,27 +503,44 @@ class DependenciesScreen(QWidget):
             return
         # A later report can restore the offer before the task finishes.
         self._offer_matches = any(
-            row.download_available
+            row.id in ("opencode", "opencode-desktop")
+            and row.status == deps.UPDATE_AVAILABLE
+            and row.download_available
             and row.installed == item.installed
             and row.newest == item.newest
             for row in report.components
         )
         if self._offer_matches or self._cancel is not None:
             return
-        self._download_item = None
+        self._clear_verified_offer()
+        if self._install is not None:
+            self._install.invalidate()
+            return
         self.download_status.clear()
         self.download_status.hide()
+
+    def _clear_verified_offer(self) -> None:
+        self._download_item = None
+        self._verified = None
+        self.install_button.hide()
         self.download_path.clear()
         self.download_path.hide()
 
     def _download(self, item: deps.Component) -> None:
-        if self._stopping or self._cancel is not None:
+        tile = self.tiles.get(item.id)
+        if (
+            self._stopping
+            or self._cancel is not None
+            or self._install is not None
+            or tile is None
+            or tile.item is not item
+            or self._dirty
+        ):
             return
+        self._clear_verified_offer()
         cancel = self._cancel = Event()
         self._download_item = item
         self._offer_matches = True
-        self.download_path.clear()
-        self.download_path.hide()
         self.download_status.setText("Checking OpenCode Desktop and GitHub releases…")
         self.download_status.show()
         self.cancel_download.setEnabled(True)
@@ -493,6 +549,8 @@ class DependenciesScreen(QWidget):
         env = self.context.env
 
         def still_displayed(*, published: bool = False) -> bool:
+            if self._cancel is not cancel:
+                return False
             if self._stopping:
                 self._cancel = None
                 return False
@@ -526,19 +584,23 @@ class DependenciesScreen(QWidget):
                 failed,
             )
 
-        def downloaded(path: Path) -> None:
+        def downloaded(package: opencode_download.Verified) -> None:
             if not still_displayed(published=True):
                 return
             self._finish_download(
                 f"OpenCode Desktop {item.newest} downloaded and verified. "
                 "SHA-256 matches GitHub metadata. "
-                "Install the saved .deb manually with Ubuntu’s package installer."
+                "Install here or use the saved .deb manually."
             )
-            self.download_path.setText(str(path))
+            self._verified = package
+            self.install_button.show()
+            self.download_path.setText(str(package.path))
             self.download_path.setCursorPosition(0)
             self.download_path.show()
 
         def failed(error: Exception) -> None:
+            if self._cancel is not cancel:
+                return
             if self._stopping:
                 self._cancel = None
                 return
@@ -553,6 +615,64 @@ class DependenciesScreen(QWidget):
         self.context.tasks.run(
             partial(opencode_download.prepare, item, env, cancel), prepared, failed
         )
+
+    def _install_verified(self) -> None:
+        saved, item = self._verified, self._download_item
+        if (
+            self._stopping
+            or self._install is not None
+            or self._cancel is not None
+            or saved is None
+            or item is None
+            or not self._offer_matches
+        ):
+            return
+        updates = self.context.updater
+        if updates is not None and not updates.reserve_desktop():
+            self.download_status.setText("Wait for the Ember update to finish.")
+            return
+
+        def progress(message: str) -> None:
+            if not self._stopping and self._install is request:
+                self.download_status.setText(message)
+
+        def finished(message: str, refresh: bool) -> None:
+            if self._stopping or self._install is not request:
+                return
+            self._install = None
+            self._clear_verified_offer()
+            self.download_status.setText(message)
+            self._enable_downloads(True)
+            if updates is not None:
+                updates.release_desktop()
+            if refresh:
+                self.check_now()
+            else:
+                self._stale_offer = True
+
+        request = self._install = DesktopInstall(
+            self.context, self._transport, saved, progress, finished
+        )
+        self.install_button.hide()
+        self._enable_downloads(False)
+        dialog = InstallDialog(saved.offer, self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        if self._stopping:
+            return
+        if self._verified is not saved:
+            finished(str(opencode_download.StaleOffer()), False)
+        elif not accepted:
+            self._install = None
+            self._enable_downloads(True)
+            self.install_button.show()
+            self.download_status.setText(
+                "Installation cancelled. You can install manually."
+            )
+            if updates is not None:
+                updates.release_desktop()
+        else:
+            request.start(item)
 
     def _cancel_download(self) -> None:
         if self._cancel is not None:
@@ -615,7 +735,9 @@ class DependenciesScreen(QWidget):
             for item in items:
                 tile = DependencyTile(item, self.context)
                 if tile.download is not None:
-                    tile.download.setEnabled(self._cancel is None)
+                    tile.download.setEnabled(
+                        self._cancel is None and self._install is None
+                    )
                     tile.download.clicked.connect(partial(self._download, item))
                 self.tiles[item.id] = tile
                 tiles.append(tile)

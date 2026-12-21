@@ -646,6 +646,28 @@ def test_hand_over_after_an_upgrade_offers_a_restart(
         assert restarts == [parts]
 
 
+def test_desktop_install_holds_existing_restart_action(
+    app_env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    version = "1.0.0"
+    monkeypatch.setattr(main, "installed_version", lambda: version)
+    restarts: list[main.EmberApp] = []
+    monkeypatch.setattr(main, "restart", restarts.append)
+    for parts in _start([], app_env, qtbot):
+        version = "2.0.0"
+        assert main.start(["--hidden"], app_env) == 0
+        window = parts.window
+        qtbot.waitUntil(lambda window=window: window.restart_offer is not None)
+        offered = window.restart_offer
+        assert offered is not None
+        assert parts.updater is not None and parts.updater.reserve_desktop()
+        assert window.restart_offer is None
+        offered.restart()
+        assert not restarts
+        parts.updater.release_desktop()
+        assert window.restart_offer is not None
+
+
 def test_package_change_offers_a_restart_without_a_second_launch(
     app_env: dict[str, str],
     qtbot: QtBot,

@@ -7,11 +7,14 @@ import os
 import re
 import secrets
 import shutil
+import stat
+import tempfile
 from collections.abc import Generator, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
+from typing import BinaryIO
 from urllib.parse import urlsplit
 
 from ember import deps, paths
@@ -177,7 +180,8 @@ def prepare(item: deps.Component, env: Mapping[str, str], cancel: Event) -> Offe
     _check_cancel(cancel)
     newest = item.newest
     if (
-        not item.download_available
+        item.id not in ("opencode", "opencode-desktop")
+        or not item.download_available
         or item.status != deps.UPDATE_AVAILABLE
         or not item.installed
         or not newest
@@ -209,9 +213,70 @@ def _inspect(path: Path, version: str, env: Mapping[str, str]) -> None:
         raise deps.ReadError(f"Expected the opencode {version} amd64 package.")
 
 
+@dataclass(frozen=True)
+class Verified:
+    """One verified package, bound to the file written by this process."""
+
+    path: Path
+    offer: Offer
+    written: os.stat_result
+
+    def check(self, info: os.stat_result) -> None:
+        """Reject replacements, edits, links and files accessible to others."""
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_nlink != 1
+            or not os.path.samestat(self.written, info)
+            or self.written.st_ctime_ns != info.st_ctime_ns
+            or not 0 < info.st_size == self.offer.size <= _MAX_SIZE
+        ):
+            raise deps.ReadError("The verified package changed or is not private.")
+
+    def check_path(self, env: Mapping[str, str]) -> None:
+        """Check the cache path without accepting symlinked directories."""
+        root = paths.cache_dir(env)
+        folder = root / "opencode-desktop"
+        if (
+            folder not in (self.path.parent, self.path.parent.parent)
+            or self.path.parent.resolve(strict=True) != self.path.parent
+        ):
+            raise deps.ReadError("Unexpected OpenCode package path.")
+        for directory in {root, folder, self.path.parent}:
+            info = directory.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+            ):
+                raise deps.ReadError("The OpenCode package folder is not private.")
+        self.check(self.path.lstat())
+
+    def verify(self, env: Mapping[str, str], copy: BinaryIO | None = None) -> None:
+        """Hash the open file and optionally copy those exact bytes."""
+        self.check_path(env)
+        digest = hashlib.sha256()
+        size = 0
+        fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            self.check(os.fstat(fd))
+            while chunk := source.read(128 * 1024):
+                size += len(chunk)
+                if size > self.offer.size:
+                    raise deps.ReadError("The verified package grew during the read.")
+                digest.update(chunk)
+                if copy is not None:
+                    copy.write(chunk)
+            self.check(os.fstat(fd))
+        if size != self.offer.size or digest.hexdigest() != self.offer.sha256:
+            raise deps.ReadError("Package size or SHA-256 differs from GitHub.")
+        self.check_path(env)
+
+
 def download(
     item: deps.Component, offer: Offer, env: Mapping[str, str], cancel: Event
-) -> Path:
+) -> Verified:
     """Recheck the confirmation, stream and inspect the package, then publish."""
     if prepare(item, env, cancel) != offer:
         raise StaleOffer()
@@ -254,4 +319,40 @@ def download(
             raise deps.ReadError("The staged package changed during verification.")
         # Leaving the staging context publishes the file atomically.
         _check_cancel(cancel)
-    return destination / _FILENAME
+    return Verified(destination / _FILENAME, offer, written)
+
+
+def snapshot(
+    item: deps.Component, saved: Verified, env: Mapping[str, str], cancel: Event
+) -> Verified:
+    """Revalidate the release and copy the download for one InstallFiles request."""
+    offer = saved.offer
+    if prepare(item, env, cancel) != offer:
+        raise StaleOffer()
+    saved.check_path(env)
+    folder = paths.cache_dir(env) / "opencode-desktop"
+    fd, name = tempfile.mkstemp(dir=folder, prefix="install-", suffix=".deb")
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            saved.verify(env, output)
+            output.flush()
+            package = Verified(path, offer, os.fstat(fd))
+        package.verify(env)
+        _inspect(path, offer.version, env)
+        _check_cancel(cancel)
+        saved.check_path(env)
+        package.check_path(env)
+        return package
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def recheck(package: Verified, env: Mapping[str, str]) -> None:
+    """Verify the simulated file and the installed bundle before installation."""
+    package.verify(env)
+    _inspect(package.path, package.offer.version, env)
+    if deps.desktop_version(env) != package.offer.installed:
+        raise StaleOffer()
+    package.check_path(env)

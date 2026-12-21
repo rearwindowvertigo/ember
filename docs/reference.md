@@ -4839,7 +4839,7 @@ uses `opencode`. Both use the same GitHub release read. The active row
 shows “active CLI” and the resolved path. JSON marks it with
 `"active_cli": true`.
 
-The Desktop row has no command or update method. Its note directs the
+The Desktop row has no shell command or CLI update method. Its note directs the
 owner to the amd64 Desktop `.deb` at <https://opencode.ai/download>.
 A missing or unusable launcher or CLI, a failed CLI version check or a
 CLI version different from the package gives `check failed` with a
@@ -4877,10 +4877,41 @@ verified file. Cancellation by that point or a failure removes the staged
 files. A later click on Cancel leaves a completed download in place.
 Dependencies shows the verified file's path in a private folder under
 `$XDG_CACHE_HOME/ember/opencode-desktop/` (default
-`~/.cache/ember/opencode-desktop/`). The owner installs the file manually.
-Ember does not open or install it. When a report no longer offers the same
-update from the same installed version, Dependencies clears the path and
-installation guidance. The verified file remains in the cache.
+`~/.cache/ember/opencode-desktop/`). The file remains there for manual
+installation. Only a successful download in the running app offers
+**Install verified update…**. Declining installation keeps the offer and
+path available. Dependencies clears both when the offer changes or is
+withdrawn, including during confirmation, or when a confirmed request
+ends, even if verification fails. Clearing the path leaves the cached
+file untouched. Ember never installs automatically.
+
+Installation requires separate confirmation. The dialog shows both
+versions, the official GitHub asset URL, size and SHA-256. The local
+package is not authenticated by apt. Save work and quit OpenCode Desktop
+before confirming. Ember never quits or starts Desktop.
+
+Ember checks the release metadata again and requires the same intact,
+strictly older installed bundle. It checks the saved file's identity,
+ownership, private permissions, size and SHA-256, and makes a new private
+copy. PackageKit receives only that copy. Ember checks the Debian package
+fields and requests a noninteractive `InstallFiles` simulation (flags 4).
+The plan must contain exactly one install or update of `opencode` at the
+confirmed version for `amd64`. Every package ID must match
+`opencode;<version>;amd64;local` exactly. PackageKit may also report that
+ID as untrusted or finished. Empty plans, repository origins, other
+packages and other changes stop the request.
+
+Before dispatch Ember rechecks the copy and the installed bundle. It
+requests local `InstallFiles` (flags 0) once. Polkit handles system
+authentication. Ember holds its own installation and restart actions
+during the request. Quitting prevents further dispatch. A request already
+sent to PackageKit can continue. The saved download remains separate.
+
+After installation, Dependencies refreshes. On PackageKit success, Ember
+checks the installed package, launcher and bundled CLI against the target.
+It reports a failed verification separately or reminds the owner to
+restart Desktop. An unavailable service, denied authorization, cancellation
+or failed operation shows the reason. Ember does not retry automatically.
 
 ### Update methods
 
@@ -5243,8 +5274,8 @@ the installed one, `The available Ember version changed` shows the
 installed, found and previously offered versions. Update must be chosen
 again to install the changed version.
 During installation, `Updating Ember` shows `Installing Ember <version>.`
-PackageKit installs only trusted packages and can prompt for authorization
-through polkit. Ember runs no `sudo` for the update.
+For Ember updates, PackageKit installs only trusted packages and can prompt
+for authorization through polkit. Ember runs no `sudo` for the update.
 
 When a focused update notice is replaced, focus follows its action or
 progress notice. Background changes to the notice preserve focus elsewhere.

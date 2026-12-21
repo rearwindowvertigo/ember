@@ -37,6 +37,7 @@ _AVAILABLE = 2
 _TRUSTED = 24
 
 type Argument = bool | int | list[str]
+type DispatchCheck = Callable[[Callable[[str | None], None]], None]
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,8 @@ class PackageKitTransport(Protocol):
         method: str,
         arguments: Sequence[Argument],
         done: Callable[[TransactionResult], None],
+        *,
+        before_dispatch: DispatchCheck | None = None,
     ) -> None:
         """Call done on the GUI thread when the transaction ends."""
 
@@ -78,6 +81,8 @@ class QtPackageKit(QObject):
         method: str,
         arguments: Sequence[Argument],
         done: Callable[[TransactionResult], None],
+        *,
+        before_dispatch: DispatchCheck | None = None,
     ) -> None:
         """Start a transaction and listen for its results without blocking."""
         bus = QDBusConnection.systemBus()
@@ -88,7 +93,10 @@ class QtPackageKit(QObject):
         args = [
             arg if isinstance(arg, (bool, list)) else _uint64(arg) for arg in arguments
         ]
-        _Transaction(bus, method, args, done, self)
+        interactive = method in _INTERACTIVE_METHODS or (
+            method == "InstallFiles" and arguments[0] == 0
+        )
+        _Transaction(bus, method, args, done, self, interactive, before_dispatch)
 
 
 class _Transaction(QObject):
@@ -99,11 +107,16 @@ class _Transaction(QObject):
         arguments: list[QDBusArgument | bool | list[str]],
         done: Callable[[TransactionResult], None],
         parent: QObject,
+        interactive: bool,
+        before_dispatch: DispatchCheck | None,
     ) -> None:
         super().__init__(parent)
         self._bus = bus
         self._method = method
         self._arguments = arguments
+        self._interactive = interactive
+        self._before_dispatch = before_dispatch
+        self._dispatched = False
         self._done: Callable[[TransactionResult], None] | None = done
         self._packages: list[tuple[int, str]] = []
         self._error: str | None = None
@@ -119,7 +132,9 @@ class _Transaction(QObject):
     ) -> None:
         message = QDBusMessage.createMethodCall(_SERVICE, path, interface, method)
         message.setArguments(arguments)
-        message.setInteractiveAuthorizationAllowed(method in _INTERACTIVE_METHODS)
+        message.setInteractiveAuthorizationAllowed(
+            self._interactive and method == self._method
+        )
         watcher = QDBusPendingCallWatcher(self._bus.asyncCall(message), self)
 
         def read_reply() -> None:
@@ -167,19 +182,31 @@ class _Transaction(QObject):
                 self._complete(f"Could not subscribe to PackageKit's {signal} signal.")
                 return
 
-        def start(_reply: QDBusMessage) -> None:
-            # A successful method reply acknowledges the request. Finished
-            # is the transaction's terminal result.
+        def dispatch(error: str | None) -> None:
+            # A check can outlive the service or its transaction.
+            if self._done is None or self._dispatched:
+                return
+            if error is not None or self._error:
+                self._complete(error or self._error)
+                return
+            self._dispatched = True
             self._call(path, _TRANSACTION, self._method, self._arguments)
 
-        if self._method in _INTERACTIVE_METHODS:
-            self._call(path, _TRANSACTION, "SetHints", [["interactive=true"]], start)
+        def start(_reply: QDBusMessage) -> None:
+            if self._before_dispatch is None:
+                dispatch(None)
+            else:
+                self._before_dispatch(dispatch)
+
+        if self._interactive or self._method == "InstallFiles":
+            hint = "interactive=true" if self._interactive else "interactive=false"
+            self._call(path, _TRANSACTION, "SetHints", [[hint]], start)
         else:
             start(reply)
 
     @Slot("uint", str, str)
     def _package(self, info: int, package_id: str, _summary: str) -> None:
-        if self._method == "Resolve":
+        if self._dispatched and self._method in ("Resolve", "InstallFiles"):
             self._packages.append((info, package_id))
 
     @Slot("uint", str)
@@ -188,7 +215,9 @@ class _Transaction(QObject):
 
     @Slot("uint", "uint")
     def _finished(self, status: int, _runtime: int) -> None:
-        if self._error or status == _SUCCESS:
+        if not self._dispatched:
+            self._complete(self._error or "PackageKit ended before dispatch.")
+        elif self._error or status == _SUCCESS:
             self._complete(self._error)
         elif status == _CANCELLED:
             self._complete(f"PackageKit cancelled {self._method}.")
@@ -321,6 +350,8 @@ class Updater(QObject):
         """Connect checks to the settings snapshot and the shared dependency read."""
         super().__init__(context)
         self._context = context
+        context.updater = self
+        self._desktop_busy = False
         self._version = version
         self._restart = restart
         self._transport = QtPackageKit(self) if transport is None else transport
@@ -342,7 +373,21 @@ class Updater(QObject):
 
     def holds_restart(self) -> bool:
         """Return whether the updater is handling the package change."""
-        return self._busy or self._restarting
+        return self._busy or self._restarting or self._desktop_busy
+
+    def reserve_desktop(self) -> bool:
+        """Hold Ember installation and restart during a Desktop request."""
+        if self._stopped or self.holds_restart():
+            return False
+        self._desktop_busy = True
+        self.install_started.emit()
+        return True
+
+    def release_desktop(self) -> None:
+        """Restore restart offers after a Desktop request."""
+        self._desktop_busy = False
+        if not self._stopped:
+            self.restart_released.emit()
 
     def _settings_changed(self) -> None:
         enabled = self._context.updates_enabled()

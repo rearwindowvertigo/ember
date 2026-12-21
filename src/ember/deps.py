@@ -1525,7 +1525,7 @@ def _desktop_install(spec: Spec, options: _Options) -> _Installed | None:
 
 
 def desktop_version(env: Mapping[str, str]) -> str:
-    """Probe only the installed Desktop bundle for a download request."""
+    """Verify the installed Desktop package, launcher and bundled CLI."""
     spec = next(item for item in load_components() if item.id == "opencode")
     options = _Options(env, True, "never", time.time(), fetch_text, TIMEOUT, ())
     files = [status.file_identity(path) for path in status.opencode_paths()]
