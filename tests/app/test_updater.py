@@ -54,9 +54,21 @@ class FakePackageKit:
         method: str,
         arguments: Sequence[updater.Argument],
         done: Callable[[updater.TransactionResult], None],
+        *,
+        before_dispatch: updater.DispatchCheck | None = None,
     ) -> None:
         """Record a method request."""
-        self.calls.append(Call(method, arguments, done))
+
+        def dispatch(error: str | None) -> None:
+            if error is None:
+                self.calls.append(Call(method, arguments, done))
+            else:
+                done(updater.TransactionResult(error=error))
+
+        if before_dispatch is None:
+            dispatch(None)
+        else:
+            before_dispatch(dispatch)
 
 
 @dataclass
@@ -282,8 +294,21 @@ def test_running_deb_checks_the_module_owner(
 
 
 @pytest.mark.parametrize("status", [1, 2])
+@pytest.mark.parametrize(
+    ("method", "flags", "interactive"),
+    [
+        ("UpdatePackages", 2, True),
+        ("InstallFiles", 4, False),
+        ("InstallFiles", 0, True),
+    ],
+)
 def test_qt_transaction_waits_for_finished_and_keeps_error_code(
-    qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, status: int
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    method: str,
+    flags: int,
+    interactive: bool,
 ) -> None:
     bus = Mock()
     messages: list[QDBusMessage] = []
@@ -303,17 +328,28 @@ def test_qt_transaction_waits_for_finished_and_keeps_error_code(
     monkeypatch.setattr(updater, "QDBusServiceWatcher", Mock())
     results: list[updater.TransactionResult] = []
     transport = updater.QtPackageKit()
-    transport.transact("UpdatePackages", [2, [_package(OFFERED)]], results.append)
+    dispatches: list[Callable[[str | None], None]] = []
+    transport.transact(
+        method,
+        [flags, [_package(OFFERED)]],
+        results.append,
+        before_dispatch=dispatches.append,
+    )
+    qtbot.waitUntil(lambda: len(dispatches) == 1)
+    assert len(messages) == 2
+    dispatches[0](None)
+    dispatches[0](None)
     qtbot.waitUntil(lambda: len(messages) == 3)
     assert results == []
     assert [message.member() for message in messages] == [
         "CreateTransaction",
         "SetHints",
-        "UpdatePackages",
+        method,
     ]
-    assert messages[1].arguments() == [["interactive=true"]]
+    assert messages[1].arguments() == [[f"interactive={str(interactive).lower()}"]]
+    assert not any(m.isInteractiveAuthorizationAllowed() for m in messages[:2])
     assert messages[-1].arguments()[0].currentSignature() == "t"
-    assert messages[-1].isInteractiveAuthorizationAllowed()
+    assert messages[-1].isInteractiveAuthorizationAllowed() == interactive
     assert [call.args[3] for call in bus.connect.call_args_list] == [
         "Package",
         "ErrorCode",
@@ -321,6 +357,7 @@ def test_qt_transaction_waits_for_finished_and_keeps_error_code(
         "Destroy",
     ]
     receiver = bus.connect.call_args_list[-1].args[4]
+    receiver._package(11, "opencode;2.6.4;amd64;local", "")
     if status != 1:
         receiver._failed(48, "Authentication was cancelled.")
     qtbot.wait(20)
@@ -328,7 +365,8 @@ def test_qt_transaction_waits_for_finished_and_keeps_error_code(
     receiver._finished(status, 10)
     receiver._finished(status, 10)
     expected = None if status == 1 else "Authentication was cancelled."
-    assert results == [updater.TransactionResult(error=expected)]
+    packages = ((11, "opencode;2.6.4;amd64;local"),) if method == "InstallFiles" else ()
+    assert results == [updater.TransactionResult(packages, expected)]
 
 
 @pytest.mark.parametrize("info", [2, 24])
@@ -339,3 +377,21 @@ def test_available_or_trusted_candidate_installs(harness: Harness, info: int) ->
         "UpdatePackages",
         [2, [_package(OFFERED)]],
     )
+
+
+def test_ember_and_desktop_reservations_do_not_overlap(harness: Harness) -> None:
+    action = harness.offer().update
+    assert action is not None
+    updates = harness.updates
+    assert updates.reserve_desktop()
+    assert updates.holds_restart() and not updates.reserve_desktop()
+    action()
+    assert not harness.transport.calls
+    updates.release_desktop()
+    action()
+    assert not updates.reserve_desktop()
+    harness.transport.calls[0].finish(error="denied")
+    assert updates.reserve_desktop()
+    updates.release_desktop()
+    updates.stop()
+    assert not updates.reserve_desktop()

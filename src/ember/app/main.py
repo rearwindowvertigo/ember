@@ -278,7 +278,13 @@ class _Controller(QObject):
         installed = installed_version()
         if installed is None or installed == self.parts.version:
             return
-        self.parts.window.show_restart(installed, lambda: restart(self.parts))
+        self.parts.window.show_restart(installed, self._restart_if_idle)
+
+    def _restart_if_idle(self) -> None:
+        if not self.parts.stopped and not (
+            self.parts.updater and self.parts.updater.holds_restart()
+        ):
+            restart(self.parts)
 
     def _apply_theme(self) -> None:
         setting = str(self.parts.context.setting("app.theme") or "system")

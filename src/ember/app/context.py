@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from threading import Event
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QObject, QProcessEnvironment, Signal
 from PySide6.QtWidgets import QDialog, QWidget
@@ -25,6 +25,9 @@ from ember.app.tasks import TaskRunner
 from ember.app.widgets import RunCommandDialog
 from ember.engines import status
 from ember.runs import core as run_core
+
+if TYPE_CHECKING:
+    from ember.app.updater import Updater
 
 STALE_TITLE = "Settings changed elsewhere."
 """The first line of the alert shown after a save refused as stale."""
@@ -112,6 +115,7 @@ class AppContext(QObject):
         """
         super().__init__(parent)
         self.env = env
+        self.updater: Updater | None = None
         self.tasks = TaskRunner(parent=self) if tasks is None else tasks
         self.runs = RunsModel(env, self.tasks, parent=self) if runs is None else runs
         self.flows = (

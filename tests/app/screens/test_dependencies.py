@@ -1,8 +1,9 @@
 import datetime
+import hashlib
 import threading
 import time
 from collections.abc import Collection
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -10,13 +11,15 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 from pytestqt.qtbot import QtBot
 
-from ember import deps, opencode_download
-from ember.app import theme
+from ember import deps, opencode_download, paths
+from ember.app import theme, updater
 from ember.app.context import AppContext
 from ember.app.screens import dependencies as screen_module
 from ember.app.screens.common import SCREEN_MARGIN
 from ember.app.screens.dependencies import DependenciesScreen, subtitle
 from ember.app.window import MainWindow
+
+from ..test_updater import FakePackageKit  # pyrefly: ignore[missing-import]
 
 
 def _component(
@@ -827,7 +830,7 @@ def test_desktop_download(
         confirmed: opencode_download.Offer,
         environment: dict[str, str],
         cancel: threading.Event,
-    ) -> Path:
+    ) -> opencode_download.Verified:
         assert threading.get_ident() != gui
         assert row == item and confirmed == offer and environment == env
         events.append("download")
@@ -837,7 +840,8 @@ def test_desktop_download(
             raise deps.ReadError("cancelled")
         if result == "failure":
             raise deps.ReadError("SHA-256 mismatch")
-        return path
+        path.write_bytes(b"verified")
+        return opencode_download.Verified(path, offer, path.stat())
 
     monkeypatch.setattr(opencode_download, "prepare", prepare)
     monkeypatch.setattr(opencode_download, "download", download)
@@ -992,7 +996,8 @@ def test_verified_guidance_follows_report(
     path.write_bytes(b"verified")
     offer = opencode_download.Offer("2.6.3", "2.6.4", 8, "c" * 64)
     monkeypatch.setattr(opencode_download, "prepare", lambda *_: offer)
-    monkeypatch.setattr(opencode_download, "download", lambda *_: path)
+    package = opencode_download.Verified(path, offer, path.stat())
+    monkeypatch.setattr(opencode_download, "download", lambda *_: package)
     monkeypatch.setattr(screen_module.DownloadDialog, "exec", lambda _: 1)
     widget, context, _ = _screen(env, qtbot, monkeypatch, _report(item))
     button = widget.tiles[item.id].download
@@ -1028,3 +1033,285 @@ def test_verified_guidance_follows_report(
     assert not widget.download_path.isVisible()
     assert not widget.download_status.isVisible()
     assert path.read_bytes() == b"verified"
+
+
+@dataclass
+class _Desktop:
+    widget: DependenciesScreen
+    context: AppContext
+    calls: _Calls
+    transport: FakePackageKit
+    updates: updater.Updater
+    original: Path
+    installed: str = "2.6.3"
+
+
+_TARGET = "opencode;2.6.4;amd64;local"
+
+
+@pytest.fixture
+def desktop_update(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, qtbot: QtBot
+) -> _Desktop:
+    item = replace(
+        _component(
+            "opencode-desktop", deps.UPDATE_AVAILABLE, installed="2.6.3", newest="2.6.4"
+        ),
+        download_available=True,
+    )
+    report = _report(_component("opencode", deps.CURRENT), item)
+    transport = FakePackageKit()
+    monkeypatch.setattr(updater, "QtPackageKit", lambda _: transport)
+    widget, context, calls = _screen(env, qtbot, monkeypatch, report)
+    updates = updater.Updater(context, "1.0", lambda: pytest.fail("Restarted Ember"))
+    root = paths.cache_dir(env)
+    folder = paths.ensure_private_dir(root / "opencode-desktop" / "release", root=root)
+    path = folder / "opencode-desktop-linux-amd64.deb"
+    data = b"fake package"
+    path.write_bytes(data)
+    path.chmod(0o600)
+    offer = opencode_download.Offer(
+        "2.6.3", "2.6.4", len(data), hashlib.sha256(data).hexdigest()
+    )
+    saved = opencode_download.Verified(path, offer, path.stat())
+    harness = _Desktop(widget, context, calls, transport, updates, path)
+    gui = threading.get_ident()
+
+    def installed(_: object) -> str:
+        assert threading.get_ident() != gui
+        if not harness.installed:
+            raise deps.ReadError("bundled CLI differs")
+        return harness.installed
+
+    def inspect(package: Path, version: str, _: object) -> None:
+        assert threading.get_ident() != gui
+        assert package != path and package.read_bytes() == data
+        assert version == offer.version
+
+    def confirm(dialog: screen_module.InstallDialog) -> int:
+        assert threading.get_ident() == gui and updates.holds_restart()
+        text = " ".join(label.text() for label in dialog.findChildren(QLabel))
+        for value in (
+            offer.url,
+            offer.sha256,
+            offer.installed,
+            offer.version,
+            "not authenticated by apt",
+            "Polkit",
+            "Save",
+            "quit",
+            "Restart",
+        ):
+            assert value in text
+        assert [
+            b.text() for b in dialog.findChildren(QPushButton) if b.isDefault()
+        ] == ["Cancel"]
+        return 1
+
+    monkeypatch.setattr(deps, "desktop_version", installed)
+    monkeypatch.setattr(deps, "debian_older", lambda *_: True)
+    monkeypatch.setattr(deps, "validate_debian_version", lambda *_: None)
+    monkeypatch.setattr(opencode_download, "_github", lambda *_: offer)
+    monkeypatch.setattr(opencode_download, "_inspect", inspect)
+    monkeypatch.setattr(opencode_download, "download", lambda *_: saved)
+    monkeypatch.setattr(screen_module.DownloadDialog, "exec", lambda _: 1)
+    monkeypatch.setattr(screen_module.InstallDialog, "exec", confirm)
+    assert widget.install_button.isHidden()
+    button = widget.tiles[item.id].download
+    assert button is not None
+    button.click()
+    qtbot.waitUntil(widget.install_button.isVisible)
+    assert not transport.calls and not updates.holds_restart()
+    return harness
+
+
+@pytest.mark.parametrize(
+    ("installed", "error", "result"),
+    [
+        ("2.6.4", None, "Restart OpenCode Desktop"),
+        ("2.6.3", None, "Found 2.6.3"),
+        ("", None, "bundled CLI differs"),
+        ("2.6.3", "Authorization denied", "Authorization denied"),
+        ("2.6.3", "PackageKit cancelled", "PackageKit cancelled"),
+    ],
+)
+def test_desktop_install(
+    desktop_update: _Desktop,
+    qtbot: QtBot,
+    installed: str,
+    error: str | None,
+    result: str,
+) -> None:
+    h = desktop_update
+    widget, calls = h.widget, h.transport.calls
+    widget.install_button.click()
+    widget.install_button.click()
+    assert h.updates.holds_restart()
+    qtbot.waitUntil(lambda: len(calls) == 1)
+    simulate = calls[0]
+    assert simulate.method == "InstallFiles" and simulate.arguments[0] == 4
+    files = simulate.arguments[1]
+    assert isinstance(files, list) and len(files) == 1
+    snapshot = Path(files[0])
+    assert snapshot != h.original and snapshot.read_bytes() == h.original.read_bytes()
+    h.context.deps_changed.emit(h.context.deps())
+    button = widget.tiles["opencode-desktop"].download
+    assert button is not None and not button.isEnabled()
+    simulate.finish((23, _TARGET), (11, _TARGET), (18, _TARGET))
+    simulate.finish((11, _TARGET))
+    qtbot.waitUntil(lambda: len(calls) == 2)
+    assert calls[1].method == "InstallFiles" and calls[1].arguments == [0, files]
+    assert snapshot.exists() and not h.calls.refresh
+    h.installed = installed
+    calls[1].finish(error=error)
+    calls[1].finish()
+    qtbot.waitUntil(lambda: h.context.tasks.pending() == 0)
+    assert h.calls.refresh == [True] and not h.calls.commands
+    assert not snapshot.exists() and not h.updates.holds_restart()
+    assert widget.download_path.isHidden() and not widget.download_path.text()
+    h.context.deps_changed.emit(_report())
+    assert result in widget.download_status.text()
+    assert h.original.exists()
+    widget.install_button.click()
+    assert len(calls) == 2 and widget.install_button.isHidden()
+
+
+@pytest.mark.parametrize(
+    "change", ["stale", "shutdown", "changed", "empty", "denied", "newer"]
+)
+def test_desktop_simulation_stops(
+    desktop_update: _Desktop, qtbot: QtBot, change: str
+) -> None:
+    h = desktop_update
+    h.widget.install_button.click()
+    qtbot.waitUntil(lambda: len(h.transport.calls) == 1)
+    simulation = h.transport.calls[0]
+    files = simulation.arguments[1]
+    assert isinstance(files, list)
+    snapshot = Path(files[0])
+    if change == "shutdown":
+        h.widget.stop_download()
+    elif change == "stale":
+        h.widget.hide()
+        h.context.deps_changed.emit(_report())
+        assert h.widget.download_path.isHidden() and not h.widget.download_path.text()
+        h.context.deps_changed.emit(h.context.deps())
+    elif change == "changed":
+        snapshot.write_bytes(b"changed")
+    elif change == "newer":
+        h.installed = "2.6.5"
+    elif change == "empty":
+        simulation.finish()
+    elif change == "denied":
+        simulation.finish(error="denied")
+    simulation.finish((12, _TARGET))
+    qtbot.waitUntil(lambda: h.context.tasks.pending() == 0)
+    assert not snapshot.exists() and h.original.exists()
+    assert len(h.transport.calls) == 1
+    assert not h.calls.refresh and not h.calls.commands
+    if change != "shutdown":
+        assert "failed" in h.widget.download_status.text()
+        assert h.widget.download_path.isHidden() and not h.widget.download_path.text()
+        assert not h.updates.holds_restart()
+
+
+@pytest.mark.parametrize("change", ["decline", "stale", "unavailable", "busy"])
+def test_desktop_confirmation(
+    desktop_update: _Desktop, monkeypatch: pytest.MonkeyPatch, qtbot: QtBot, change: str
+) -> None:
+    h = desktop_update
+
+    def confirm(_: object) -> int:
+        if change == "stale":
+            h.context.deps_changed.emit(_report())
+            assert h.widget.download_path.isHidden()
+            assert not h.widget.download_path.text()
+        return int(change != "decline")
+
+    def unavailable(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("PackageKit unavailable")
+
+    monkeypatch.setattr(screen_module.InstallDialog, "exec", confirm)
+    if change == "unavailable":
+        monkeypatch.setattr(h.transport, "transact", unavailable)
+    if change == "busy":
+        h.updates._busy = True
+    h.widget.install_button.click()
+    qtbot.waitUntil(lambda: h.context.tasks.pending() == 0)
+    reason = {
+        "decline": "cancelled",
+        "stale": "changed",
+        "unavailable": "unavailable",
+        "busy": "Wait",
+    }
+    assert reason[change] in h.widget.download_status.text()
+    assert not h.transport.calls and h.original.exists()
+    assert h.updates.holds_restart() == (change == "busy")
+    if change in ("decline", "busy"):
+        assert h.widget.download_path.isVisible()
+        assert h.widget.download_path.text() == str(h.original)
+        assert h.widget.install_button.isVisible()
+    else:
+        assert h.widget.download_path.isHidden() and not h.widget.download_path.text()
+        assert h.widget.install_button.isHidden()
+
+
+@pytest.mark.parametrize("replace_file", [False, True])
+def test_invalid_download_retires_manual_path(
+    desktop_update: _Desktop, qtbot: QtBot, replace_file: bool
+) -> None:
+    h = desktop_update
+    if replace_file:
+        replacement = h.original.with_suffix(".new")
+        replacement.write_bytes(h.original.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(h.original)
+    else:
+        h.original.write_bytes(b"edited")
+    content = h.original.read_bytes()
+    h.widget.install_button.click()
+    qtbot.waitUntil(lambda: h.context.tasks.pending() == 0)
+    assert not h.transport.calls
+    assert h.widget.download_path.isHidden() and not h.widget.download_path.text()
+    assert h.widget.install_button.isHidden()
+    h.context.deps_changed.emit(_report())
+    assert "failed" in h.widget.download_status.text()
+    assert h.original.read_bytes() == content
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_desktop_queued_recheck_cannot_dispatch(
+    desktop_update: _Desktop, qtbot: QtBot, stop: bool
+) -> None:
+    h = desktop_update
+    h.widget.install_button.click()
+    qtbot.waitUntil(lambda: len(h.transport.calls) == 1)
+    h.transport.calls[0].finish((11, _TARGET))
+    # The worker completed, but its GUI callback is still queued.
+    assert h.context.tasks.wait(5000)
+    if stop:
+        h.widget.stop_download()
+    else:
+        h.context.deps_changed.emit(_report())
+    qtbot.waitUntil(lambda: h.context.tasks.pending() == 0)
+    assert len(h.transport.calls) == 1 and not h.calls.refresh
+
+
+def test_shutdown_during_desktop_install(
+    desktop_update: _Desktop, qtbot: QtBot
+) -> None:
+    h = desktop_update
+    h.widget.install_button.click()
+    qtbot.waitUntil(lambda: len(h.transport.calls) == 1)
+    h.transport.calls[0].finish((11, _TARGET))
+    qtbot.waitUntil(lambda: len(h.transport.calls) == 2)
+    install = h.transport.calls[1]
+    files = install.arguments[1]
+    assert isinstance(files, list)
+    path = Path(files[0])
+    h.widget.stop_download()
+    assert path.exists()
+    install.finish()
+    qtbot.waitUntil(lambda: h.context.tasks.pending() == 0)
+    assert not path.exists() and h.original.exists()
+    assert not h.calls.refresh
