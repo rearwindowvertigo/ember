@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.43.0](https://github.com/rearwindowvertigo/ember/compare/v0.42.0...v0.43.0) (2026-12-21)
+
+
+### Added
+
+* **deps:** install verified OpenCode Desktop updates with PackageKit ([c8f6f6e](https://github.com/rearwindowvertigo/ember/commit/c8f6f6ef3da67a9266d06f0481e99a24495068eb))
+
 ## [0.42.0](https://github.com/rearwindowvertigo/ember/compare/v0.41.2...v0.42.0) (2026-12-20)
 
 
