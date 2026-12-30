@@ -14,13 +14,19 @@ from dataclasses import replace
 from threading import Event
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QObject, QProcessEnvironment, Signal
+from PySide6.QtCore import (
+    QFileSystemWatcher,
+    QObject,
+    QProcessEnvironment,
+    QTimer,
+    Signal,
+)
 from PySide6.QtWidgets import QDialog, QWidget
 
-from ember import choices, db, terminals, updates
+from ember import choices, db, paths, terminals, updates
 from ember import deps as dependencies
 from ember.app.flows import FlowsModel
-from ember.app.runs import RunsModel
+from ember.app.runs import BACKSTOP_MS, RunsModel
 from ember.app.tasks import TaskRunner
 from ember.app.widgets import RunCommandDialog
 from ember.engines import status
@@ -28,6 +34,10 @@ from ember.runs import core as run_core
 
 if TYPE_CHECKING:
     from ember.app.updater import Updater
+
+SETTINGS_SETTLE_MS = 1_000
+"""How long after a change the settings are read once more. SQLite writes a
+commit to its log before other connections can see it."""
 
 STALE_TITLE = "Settings changed elsewhere."
 """The first line of the alert shown after a save refused as stale."""
@@ -145,6 +155,15 @@ class AppContext(QObject):
             ]
         ] = deque()
         self._saving = False
+        self._settings_reads = 0
+        self._settings_unread = False
+        self._settings_check_queued = False
+        self._settings_watcher = QFileSystemWatcher(self)
+        self._settings_watcher.directoryChanged.connect(self._settings_path_changed)
+        self._settings_watcher.fileChanged.connect(self._settings_path_changed)
+        self._settings_timer = QTimer(self)
+        self._settings_timer.setSingleShot(True)
+        self._settings_timer.timeout.connect(self._settings_timeout)
 
     # Settings
 
@@ -176,57 +195,147 @@ class AppContext(QObject):
         """
         self._read_settings(done, None)
 
+    def watch_settings(self) -> None:
+        """Follow settings changes other programs make, such as `emb choices`.
+
+        Call this before the first read, so no change falls between the two.
+        The settings are read at each change, once more when the change has
+        settled, and every `BACKSTOP_MS` for a change the watch missed. Only a
+        new generation is published, so a claim that takes no one-time choice
+        redraws nothing. The app's own saves publish their snapshot
+        themselves; a change seen during one is read after it.
+        """
+        self._watch_settings_files()
+        self._settings_timer.start(BACKSTOP_MS)
+
+    def _settings_path_changed(self, path: str) -> None:
+        # A file that was replaced or deleted is watched again by the check.
+        if path in self._settings_watcher.files():
+            self._settings_watcher.removePath(path)
+        self._settings_timer.start(SETTINGS_SETTLE_MS)
+        self._check_settings()
+
+    def _settings_timeout(self) -> None:
+        self._settings_timer.start(BACKSTOP_MS)
+        self._check_settings()
+
+    def _check_settings(self) -> None:
+        """Read the settings for a change made elsewhere.
+
+        The read waits for a save or another settings read in flight.
+        """
+        if self._saving or self._settings_reads:
+            self._settings_check_queued = True
+            return
+        self._settings_check_queued = False
+        self._watch_settings_files()
+        self._read_settings(
+            None, None, publish=self._publish_new_generation, repeat_error=False
+        )
+
+    def _run_queued_check(self) -> None:
+        if self._settings_check_queued:
+            self._check_settings()
+
+    def _watch_settings_files(self) -> None:
+        """Watch the database, its write-ahead log and their folder.
+
+        A commit can stay in the log while another connection is open. The
+        folder's watch sees the files come and go; until it exists, its
+        nearest parent is watched.
+        """
+        database = paths.settings_db_path(self.env)
+        files = (database, database.with_name(database.name + "-wal"))
+        wanted = {str(next(p for p in database.parents if p.is_dir()))}
+        wanted.update(str(path) for path in files if path.is_file())
+        watcher = self._settings_watcher
+        watched = {*watcher.files(), *watcher.directories()}
+        if gone := watched - wanted:
+            watcher.removePaths(sorted(gone))
+        if new := wanted - watched:
+            watcher.addPaths(sorted(new))
+
     def _read_settings(
         self,
         done: Callable[[], None] | None,
         after: Callable[[Exception | None], None] | None,
         *,
-        changed_only: bool = False,
+        publish: Callable[[dict[str, Any], dict[str, Any] | None], None] | None = None,
+        repeat_error: bool = True,
     ) -> None:
         """Read settings and pass the read error or `None` to `after`.
 
-        A changed-only read keeps a newer snapshot that arrived while it ran.
+        `publish` receives the snapshot and the one held when the read began;
+        without it the snapshot is always published. Without `repeat_error` a
+        failure that follows another failure is not reported again.
         """
         previous = self._settings
+        self._settings_reads += 1
+
+        def finished(error: Exception | None) -> None:
+            """Notify the completion callback, then run a check that waited."""
+            try:
+                if after is not None:
+                    after(error)
+            finally:
+                self._settings_reads -= 1
+                self._run_queued_check()
 
         def loaded(snapshot: dict[str, Any]) -> None:
             """Publish the snapshot and notify the read's callbacks."""
-            if changed_only:
-                self._publish_changed_settings(snapshot, previous)
-            else:
-                self._publish_settings(snapshot)
             try:
+                if publish is None:
+                    self._publish_settings(snapshot)
+                else:
+                    publish(snapshot, previous)
                 if done is not None:
                     done()
             finally:
-                if after is not None:
-                    after(None)
+                finished(None)
 
         def failed(error: Exception) -> None:
             """Report the read failure and notify its completion callback."""
-            self.settings_failed.emit(
-                f"Ember could not read its settings: {error}. "
-                "Try again; if this keeps happening, check the settings "
-                "database's folder."
-            )
-            if after is not None:
-                after(error)
+            report = repeat_error or not self._settings_unread
+            self._settings_unread = True
+            if report:
+                self.settings_failed.emit(
+                    f"Ember could not read its settings: {error}. "
+                    "Try again; if this keeps happening, check the settings "
+                    "database's folder."
+                )
+            finished(error)
 
         self.tasks.run(self._settings_snapshot, loaded, failed)
 
     def _publish_settings(self, snapshot: dict[str, Any]) -> None:
         self._settings = snapshot
+        self._settings_unread = False
         self.settings_changed.emit(snapshot)
+
+    def _publish_new_generation(
+        self, snapshot: dict[str, Any], previous: dict[str, Any] | None
+    ) -> None:
+        """Publish a new generation, or the first snapshot after a failed read.
+
+        A save in flight publishes its own snapshot, so the check waits for it.
+        """
+        if self._saving:
+            self._settings_check_queued = True
+        elif self._settings_unread or snapshot["generation"] != self.settings().get(
+            "generation"
+        ):
+            self._publish_changed_settings(snapshot, previous)
 
     def _publish_changed_settings(
         self, snapshot: dict[str, Any], previous: dict[str, Any] | None
     ) -> None:
+        """Publish a changed snapshot unless a newer one arrived meanwhile."""
         current = self.settings()
         if self._settings is not previous and (
             (snapshot["generation"] or 0) <= (current.get("generation") or 0)
         ):
             return
-        if snapshot != current:
+        if self._settings_unread or snapshot != current:
             self._publish_settings(snapshot)
 
     def _settings_snapshot(self) -> dict[str, Any]:
@@ -298,6 +407,7 @@ class AppContext(QObject):
         """Send the next save and deliver its callbacks before advancing."""
         if not self._save_queue:
             self._saving = False
+            self._run_queued_check()
             return
         self._saving = True
         values, done, result, expect = self._save_queue.popleft()
@@ -452,7 +562,9 @@ class AppContext(QObject):
         self._deps_busy = True
         if check_now and self.settings_ready():
             self._deps_reading_settings = True
-            self._read_settings(None, self._deps_settings_read, changed_only=True)
+            self._read_settings(
+                None, self._deps_settings_read, publish=self._publish_changed_settings
+            )
         else:
             self._read_deps(check_now, True)
 

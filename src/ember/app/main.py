@@ -423,6 +423,7 @@ def start(argv: list[str], env: Mapping[str, str] | None = None) -> EmberApp | i
         if not args.hidden or tray is None:
             window.show()
 
+        context.watch_settings()
         context.reload_settings()
         context.refresh_engines()
         context.runs.start()
