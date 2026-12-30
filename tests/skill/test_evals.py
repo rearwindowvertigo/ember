@@ -1658,9 +1658,12 @@ def test_generated_status_replies_carry_their_next_line(
             )
         else:
             error = (replies / "run-status.err").read_text()
-            assert error == (
-                f"{document['next']}\n{exits.report(73, document['last_variant'])}\n"
+            report = exits.report(
+                73,
+                document["last_variant"],
+                capacity_retries=document["capacity_retries"],
             )
+            assert error == f"{document['next']}\n{report}\n"
             assert error.startswith("next: ")
 
 
@@ -1835,9 +1838,7 @@ def test_denied_path_case_keeps_every_attempt_and_owner_action(
     assert set(denials) == set(expected)
     for path, (reason, allow) in expected.items():
         assert denials[path] == {"path": path, "reason": reason, "allow_path": allow}
-        warning = f"WARNING: {run_id} was denied {path}"
-        if reason != "hidden":
-            warning += f" ({reason})"
+        warning = f"WARNING: {run_id} was denied {path} ({reason})"
         assert result.stderr.splitlines().count(warning) == 1
     owner_prefix = (
         "the turn finished (exit 0); read access is needed only if "
@@ -1965,11 +1966,12 @@ def test_provider_error_case_streams_and_status(
     )
     status = work.emb("run", "--status", run_id, "--json")
     assert status.returncode == 0
-    assert status.stderr == (
-        f"{exits.line(73, variant, run=run_id)}\n{exits.report(73, variant)}\n"
-    )
-    assert result.stderr.splitlines()[-1] == exits.report(73, variant)
     document = json.loads(status.stdout)
+    report = exits.report(73, variant, capacity_retries=document["capacity_retries"])
+    assert status.stderr == f"{next_line}\n{report}\n"
+    assert result.stderr.splitlines()[-1] == report
+    if variant == "capacity":
+        assert report is not None and "automatic retries are off" in report
     assert document["step"] == "failed"
     assert document["last_exit"] == 73
     assert document["last_variant"] == variant
@@ -1991,6 +1993,20 @@ def test_provider_error_case_streams_and_status(
         assert "retry 1 of 2 in 30s" in result.stderr
         assert turn["seconds"] == 40
         assert sum(a["seconds"] for a in attempts) == 10
+
+
+def test_the_skill_hook_takes_no_reply_and_is_not_logged(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    work = case("provider-fallback", tmp_path, env)
+    before = work.calls()
+    hook = work.emb("run", "--announcement-hook")
+    assert (hook.returncode, hook.stdout, hook.stderr) == (0, "", "")
+    assert work.calls() == before
+    start = work.emb(
+        "run", "--engine", "codex", "--dir", ".", "--task-file", work.brief()
+    )
+    assert start.returncode == 73
 
 
 def test_provider_fallback_case_names_and_takes_the_fallback_start(
@@ -2095,7 +2111,9 @@ def test_denied_path_wait_ends_only_after_answer(
     )
     run_id = started.stdout.splitlines()[0].removeprefix("run ")
     assert "next:" not in started.stderr
-    assert "Overview offers no Allow reading for /eval/home/.ssh" in started.stderr
+    assert (
+        "Overview offers no Allow reading for /eval/home/.ssh; it can hold credentials;"
+    ) in started.stderr
     assert "folders inside $XDG_CONFIG_HOME are never offered" in started.stderr
     options = ["--json"] if as_json else []
     waiting = work.emb("run", "--status", run_id, *options)

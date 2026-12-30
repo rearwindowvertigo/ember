@@ -868,7 +868,10 @@ def _check_settings(
         from ember import sandbox
 
         for path in _string_list(checked["sandbox.read"]):
-            problem = sandbox.read_path_problem(path, env)
+            try:
+                problem = sandbox.read_path_problem(path, env)
+            except (OSError, ValueError) as error:
+                problem = f"{path!r} cannot be resolved: {error}"
             if problem:
                 _fail(problem)
     return checked

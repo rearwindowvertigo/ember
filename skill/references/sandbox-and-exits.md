@@ -103,11 +103,11 @@ configuration checks apply to that folder. The `owner:` line and
 Ember checks the output and screen for `Permission denied`, `Operation
 not permitted` or `EACCES` naming an absolute or `~/` path. It keeps the
 union across capacity attempts, deduplicated by resolved hidden path, and
-prints one `WARNING: <run> was denied <path>` per path per turn. No detected
-denials gives `[]`; an older outcome without the field also gives `[]`.
-A broken outcome gives null, which is unknown. A diagnostic line found in
-the run's brief, its turn messages, its `--read` files or its worktree's
-tracked files is text the worker read, and is not recorded.
+prints one `WARNING: <run> was denied <path> (<reason>)` per path per turn.
+No detected denials gives `[]`; an older outcome without the field also
+gives `[]`. A broken outcome gives null, which is unknown. A diagnostic
+line found in the run's brief, its turn messages, its `--read` files or its
+worktree's tracked files is text the worker read, and is not recorded.
 A denial inside a folder in Settings, Hidden notices
 (`sandbox.hidden_notices`) keeps its `WARNING:` line and entry but prints
 no `owner:` line and records no owner wait: report it without waiting.

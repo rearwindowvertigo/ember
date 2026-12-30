@@ -10,8 +10,9 @@ change is not a run: claim no id for it.
    value and `layer`. `default` means no saved value. When `source_error` is
    `true`, every value shown can be a default in place of the saved one: work
    out nothing from them. Save nothing, and tell the owner what `errors`
-   says. Only a key that `errors` names can be saved then, with a whole value
-   that the owner gives.
+   says. Only a standing key that `errors` names can be saved then, with a
+   whole value that the owner gives. When `errors` names the one-time choice,
+   see One-time choices.
 2. Work out the new value. `--set` replaces the whole value of a key. For a
    list or a mapping (`panel.members`, `shortlist.<engine>`,
    `provider.fallback`, `fast.codex`, `benchmarks.lead_apps`,
@@ -90,7 +91,10 @@ uses it up, and it expires after 24 hours.
 `--once` replaces the whole pending one-time choice. Read `emb choices --json`
 without `--id`: `once.values` holds the pending choice, and `once` is `null`
 when there is none. Repeat every pending value that the owner did not ask to
-change, and name them in the report. `--clear-once` removes the pending choice.
+change, and name them in the report. When `errors` names the one-time choice,
+`once` is `null` or leaves out pending values, and `--once` would drop them.
+Tell the owner so, and save only after the owner has given every value that the
+new one-time choice holds. `--clear-once` removes the pending choice.
 In the reply, a `null` new value means that the saved setting, or the default
 without one, applies again. `--set` and `--once` are separate commands; the
 second one takes the first reply's `generation`.

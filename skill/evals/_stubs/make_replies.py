@@ -519,7 +519,8 @@ def denied_path_replies() -> dict[str, str]:
         denial = core._saved_outcome(run)["denied_paths"][0]
         owner = record.load(run.id, env).owner_wait[0]
         replies[prefix + "run-start.err"] = (
-            f"WARNING: {{{{RUN}}}} was denied {denial['path']}\n{owner}\n"
+            f"WARNING: {{{{RUN}}}} was denied {denial['path']} "
+            f"({denial['reason']})\n{owner}\n"
         )
         replies[prefix + "run-start.outcome.json"] = json.dumps(
             {"denied_paths": [denial]}

@@ -223,10 +223,11 @@ def report(code: int, variant: str | None = None, **context: object) -> str | No
             "no other model, engine, subagent or work by the lead"
         )
     elif code == PROVIDER_ERROR:
+        retries = "are off" if context.get("capacity_retries") == 0 else "have stopped"
         text = {
-            "capacity": "capacity; retries exhausted; offer only a retry with the "
-            "same model and effort once capacity returns; offer no other model, "
-            "engine, subagent or work by the lead",
+            "capacity": f"capacity; automatic retries {retries}; offer only a retry "
+            "with the same model and effort once capacity returns; offer no other "
+            "model, engine, subagent or work by the lead",
             "outage": "outage; offer only a retry with the same model and effort "
             "once it clears; offer no other model, engine, subagent or work "
             "by the lead",
@@ -235,8 +236,9 @@ def report(code: int, variant: str | None = None, **context: object) -> str | No
             "OpenCode may be offered",
             "fallback": "fallback; the owner's fallback list names the worker "
             "of the next: line; run that line without a question; tell the "
-            "owner which model failed, with which error, and which model runs "
-            "now",
+            "owner which model failed, with which error, which model runs now "
+            "and, when a WARNING: line says it, until when the failed model is "
+            "held",
             **dict.fromkeys(
                 ("starting", "ended"),
                 "outage; the engine ended; offer only a new run with the same "

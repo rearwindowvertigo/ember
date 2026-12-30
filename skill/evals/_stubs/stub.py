@@ -2705,6 +2705,9 @@ def main(argv: list[str]) -> int:
     Returns:
         The exit code.
     """
+    if argv == ["run", "--announcement-hook"]:
+        # The skill's own hook runs this after a Bash call; it takes no reply.
+        return 0
     setup = bool(os.environ.get("EMBER_EVAL_SETUP"))
     name = route(argv)
     state = load_state()

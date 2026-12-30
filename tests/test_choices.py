@@ -1163,6 +1163,22 @@ def test_undo_is_none_when_a_read_folder_is_now_refused(
     assert reply["undo"] is None
 
 
+def test_a_stored_read_folder_that_is_no_path_can_be_cleared(
+    env: dict[str, str],
+) -> None:
+    choices.set_settings({"app.theme": "dark"}, env=env)
+    _raw(
+        env,
+        "INSERT INTO settings (key, value) VALUES ('sandbox.read', ?)",
+        json.dumps(["/data/a\0b"]),
+    )
+    reply = choices.clear_settings(["sandbox.read"], env=env)
+    assert reply["changed"]["sandbox.read"]["new"] is None
+    assert reply["undo"] is None
+    with pytest.raises(choices.InvalidChoiceError, match="cannot be resolved"):
+        choices.set_settings({"sandbox.read": ["/data/a\0b"]}, env=env)
+
+
 def test_a_write_that_changes_nothing_has_nothing_to_undo(
     env: dict[str, str],
 ) -> None:

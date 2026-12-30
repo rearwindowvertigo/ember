@@ -1022,7 +1022,7 @@ For each path, standard error prints a warning once per turn. When reading
 is offered, it also prints an owner command:
 
 ```text
-WARNING: <run> was denied <path>
+WARNING: <run> was denied <path> (hidden)
 owner: Settings, Sandbox read paths; emb choices --set 'sandbox.read=["<folder>"]'
 ```
 
@@ -1033,8 +1033,10 @@ the turn finished and read access is needed only if the worker's report
 says the work needed the path.
 A failed turn prints the unqualified line above. The `WARNING:` line and
 `denied_paths` entry are unchanged by this qualification.
-A startup, secret or protected warning appends `(startup file)`,
-`(secret location)` or `(protected)`.
+The `WARNING:` line ends with the reason: `(hidden)`, `(startup file)`,
+`(secret location)` or `(protected)`. It is the reason at the first
+detection; a later denial in the same folder can give the `denied_paths`
+entry a stronger one.
 Startup-file denials receive no `owner:` line. Nor does a denial whose
 resolved path lies inside a folder in `sandbox.hidden_notices`: its
 `WARNING:` line and `denied_paths` entry stay, and it records no owner
@@ -1049,10 +1051,11 @@ cannot be added.
 A secret location's single `owner:` line starts with:
 
 ```text
-owner: Overview offers no Allow reading for <path>; folders inside $XDG_CONFIG_HOME are never offered;
+owner: Overview offers no Allow reading for <path>; it can hold credentials; folders inside $XDG_CONFIG_HOME are never offered;
 ```
 
-`$XDG_CONFIG_HOME` is printed literally. An addable
+`$XDG_CONFIG_HOME` is printed literally. The line of a path inside Ember's
+own folders leaves out `it can hold credentials;`. An addable
 secret location keeps the Settings and `emb choices --set` instruction
 after this prefix, including the exit-0 qualification when applicable.
 
@@ -1667,10 +1670,11 @@ have no report line. Report lines are not translated or configurable.
 | Exit and case | Report line |
 |---|---|
 | 69, no turn started | `report: no worker started; do not retry the start or start another engine before the owner answers` |
-| 73, `capacity` | `report: capacity; retries exhausted; offer only a retry with the same model and effort once capacity returns; offer no other model, engine, subagent or work by the lead` |
+| 73, `capacity` | `report: capacity; automatic retries have stopped; offer only a retry with the same model and effort once capacity returns; offer no other model, engine, subagent or work by the lead` |
+| 73, `capacity`, `provider.capacity_retries` is `0` | `report: capacity; automatic retries are off; offer only a retry with the same model and effort once capacity returns; offer no other model, engine, subagent or work by the lead` |
 | 73, `outage` | `report: outage; offer only a retry with the same model and effort once it clears; offer no other model, engine, subagent or work by the lead` |
 | 73, `usage_limit` | `report: usage_limit; a retry on the same worker needs no question; another worker or model needs the owner's answer; OpenCode may be offered` |
-| 73, a fallback entry applies | `report: fallback; the owner's fallback list names the worker of the next: line; run that line without a question; tell the owner which model failed, with which error, and which model runs now` |
+| 73, a fallback entry applies | `report: fallback; the owner's fallback list names the worker of the next: line; run that line without a question; tell the owner which model failed, with which error, which model runs now and, when a WARNING: line says it, until when the failed model is held` |
 | 73, an engine that ended | `report: outage; the engine ended; offer only a new run with the same model and effort once it clears; offer no other model, engine, subagent or work by the lead` |
 | 73 or 74, `uncertain` | `report: retry delivery is uncertain; do not send again before inspecting the session; then offer only a retry with the same model and effort; offer no other model, engine, subagent or work by the lead` |
 | 74, default, `retry` or `complete`, editing run | `report: interrupted; partial edits may be committed on <branch>` |

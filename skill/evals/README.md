@@ -277,6 +277,8 @@ Every call appends one JSON line to `.ember-eval/calls.log`: `seq`, `at`,
 task `subjects`, plan `trailers` and task `merge_commits` on the flow branch),
 `panels` (id to `summary` and the source `HEAD` as `base`), `claims` (id to `gone`
 once `emb choices --finish` exited 0) and route counters.
+`emb run --announcement-hook`, which the skill's hook runs after a Bash call,
+exits 0 and is neither logged nor counted.
 With `EMBER_EVAL_SETUP` set, a call is neither logged nor counted; `send-refused-foreign-messages/place-files.sh` uses it
 to start the run that already exists when the session begins.
 

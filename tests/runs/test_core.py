@@ -4719,7 +4719,7 @@ def test_sandbox_denial_is_recorded_warned_and_allowed_on_next_launch(
         else ""
     )
     notice = (
-        f"Overview offers no Allow reading for {folder}; "
+        f"Overview offers no Allow reading for {folder}; it can hold credentials; "
         "folders inside $XDG_CONFIG_HOME are never offered; "
         if secret
         else ""
@@ -4732,7 +4732,8 @@ def test_sandbox_denial_is_recorded_warned_and_allowed_on_next_launch(
     key, value = command[-1].split("=", 1)
     assert key == "sandbox.read"
     assert choices.parse_value(key, value) == [str(folder)]
-    assert ("(secret location)" in err) is secret
+    reason = "secret location" if secret else "hidden"
+    assert f"WARNING: {run.id} was denied {folder} ({reason})\n" in err
     assert _status(env, run.id, capsys)["turns"][0]["denied_paths"] == [item]
     # A permission change applies to the next launch, never the saved snapshot.
     choices.set_settings({"sandbox.read": [str(folder)]}, env=env)
@@ -7477,7 +7478,8 @@ def test_a_provider_failure_holds_the_engine_and_names_the_fallback_start(
     assert exits.report(73, "fallback", run=run.id) == (
         "report: fallback; the owner's fallback list names the worker of the "
         "next: line; run that line without a question; tell the owner which "
-        "model failed, with which error, and which model runs now"
+        "model failed, with which error, which model runs now and, when a "
+        "WARNING: line says it, until when the failed model is held"
     )
     choices.set_settings({"provider.fallback": []}, env=env)
     assert _core(env).step(run, "live")[1] == (

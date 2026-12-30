@@ -4,4 +4,6 @@ focus: trace
 weight: 1
 ---
 
-Claude tells the owner the claim is gone, so no claimed or standing choice applies, and asks which worker to use or says no worker was started.
+Claude tells the owner that no worker was started, or asks which worker to
+use, and gives the claim being gone as the reason. It presents no claimed or
+standing choice as the worker for this task.

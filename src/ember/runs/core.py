@@ -2854,8 +2854,7 @@ class Core:
                     continue
                 denials.append(item)
                 self._warn(
-                    f"WARNING: {run.id} was denied {item['path']}"
-                    + (f" ({item['reason']})" if item["reason"] != "hidden" else "")
+                    f"WARNING: {run.id} was denied {item['path']} ({item['reason']})"
                 )
         data = {
             **saved,
@@ -2974,7 +2973,8 @@ class Core:
                 if item["reason"] == "secret location":
                     text = (
                         f"owner: Overview offers no Allow reading for {item['path']}; "
-                        "folders inside $XDG_CONFIG_HOME are never offered; "
+                        + ("" if problem else "it can hold credentials; ")
+                        + "folders inside $XDG_CONFIG_HOME are never offered; "
                         + text.removeprefix("owner: ")
                     )
                 self._warn(text)
