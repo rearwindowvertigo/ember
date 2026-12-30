@@ -3,8 +3,8 @@
 Exit codes follow BSD `sysexits.h`. For `emb choices` and `emb engines`: 0 on
 success, 64 for a usage error or an invalid value, 74 when the settings
 database cannot be opened or read, 75 for a stale generation or a busy
-database, 77 for an owner option without a terminal and 78 for an unsupported
-database schema. `emb run` uses the table in `ember.runs.exits`; `emb merge`
+database, 77 for a change to an owner key without a terminal and 78 for an
+unsupported database schema. `emb run` uses the table in `ember.runs.exits`; `emb merge`
 and `emb cleanup` use the codes in `ember.branches`. `emb ground` exits 0 once
 it has printed, 64 for a usage error and 66 when `--dir` does not exist or is
 not a folder, or, without `--dir`, when the current folder cannot be read.
@@ -28,6 +28,7 @@ import argparse
 import contextlib
 import json
 import re
+import shlex
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -136,7 +137,7 @@ def _add_choices(parser: argparse.ArgumentParser) -> None:
         "--expect-generation",
         type=int,
         metavar="N",
-        help="refuse the write unless the generation is N",
+        help="refuse the write unless the generation is N; needed without a terminal",
     )
 
 
@@ -659,7 +660,8 @@ def build_parser() -> argparse.ArgumentParser:
             help="read settings and choices, claim or set them",
             description=(
                 "Read settings and choices, claim or release a one-time choice, "
-                "or set settings and one-time choices at a terminal."
+                "or change settings and one-time choices. The settings that limit "
+                "workers or hold a command line change only at a terminal."
             ),
         )
     )
@@ -818,6 +820,27 @@ def _pairs(items: list[str], option: str) -> dict[str, object]:
     return values
 
 
+_CHOICES_WRITES = ("--set", "--clear", "--once", "--clear-once")
+"""The `emb choices` options that change a setting or the one-time choice."""
+
+
+def _refuse_owner_keys(args: argparse.Namespace) -> bool:
+    """Print the refusal and the owner's command when a write names an owner key."""
+    parts = [("--set", text) for text in args.set]
+    parts += [("--clear", name) for name in args.clear]
+    names = [text.partition("=")[0] for _, text in parts]
+    if not (kept := [name for name in names if name in choices.OWNER_KEYS]):
+        return False
+    print(
+        f"emb choices: only the owner changes {', '.join(kept)}, at a terminal; "
+        "nothing was saved",
+        file=sys.stderr,
+    )
+    words = [word for part in parts for word in part]
+    print(f"owner: {shlex.join(['emb', 'choices', *words])}", file=sys.stderr)
+    return True
+
+
 def _choices_action(args: argparse.Namespace) -> str:
     """Return the one action the arguments ask for, checking combinations."""
     given = [
@@ -847,8 +870,7 @@ def _choices_action(args: argparse.Namespace) -> str:
         raise UsageError(f"--request cannot be used with {action}")
     if args.brief and action not in ("read", "--claim"):
         raise UsageError(f"--brief cannot be used with {action}")
-    owner = ("--set", "--clear", "--once", "--clear-once")
-    if args.expect_generation is not None and action not in owner:
+    if args.expect_generation is not None and action not in _CHOICES_WRITES:
         raise UsageError(
             "--expect-generation needs --set, --clear, --once or --clear-once"
         )
@@ -864,11 +886,15 @@ def _run_choices(args: argparse.Namespace, env: Mapping[str, str] | None) -> int
         action = _choices_action(args)
     except UsageError as error:
         return fail(EX_USAGE, str(error))
-    if (
-        action in ("--set", "--clear", "--once", "--clear-once")
-        and not sys.stdin.isatty()
-    ):
-        return fail(EX_NOPERM, "owner options require a terminal")
+    if action in _CHOICES_WRITES and not sys.stdin.isatty():
+        if _refuse_owner_keys(args):
+            return EX_NOPERM
+        if args.expect_generation is None:
+            return fail(
+                EX_USAGE,
+                f"{action} without a terminal needs --expect-generation with the "
+                "generation that emb choices printed",
+            )
     expect = args.expect_generation
     calls: dict[str, Callable[[], dict[str, Any]]] = {
         "read": lambda: choices.read(

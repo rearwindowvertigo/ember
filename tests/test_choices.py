@@ -1,5 +1,6 @@
 import json
 import multiprocessing
+import shlex
 import sqlite3
 import sys
 import threading
@@ -449,9 +450,31 @@ def test_invalid_request_is_refused_before_anything_is_written(
     assert not _db_path(env).exists()
 
 
-def test_read_without_id_ignores_pending_once(env: dict[str, str]) -> None:
-    choices.set_once({"single.writer_as": "subagent"}, env=env)
-    assert _answer(choices.read(env=env), "single.writer_as") == ("cli", "default")
+def test_read_without_id_shows_pending_once_beside_the_answers(
+    env: dict[str, str],
+) -> None:
+    choices.set_once({"single.writer_as": "subagent"}, env=env, now=T0)
+    reply = choices.read(env=env, now=T0 + 1)
+    assert _answer(reply, "single.writer_as") == ("cli", "default")
+    assert reply["once"] == {
+        "values": {"single.writer_as": "subagent"},
+        "set_at": T0,
+        "expires_at": T0 + DAY,
+    }
+    assert choices.read(env=env, now=T0 + DAY)["once"] is None
+    assert "once" not in choices.read("run-000001", env=env, now=T0 + 1)
+
+
+def test_the_read_once_values_keep_a_pending_choice_across_writes(
+    env: dict[str, str],
+) -> None:
+    choices.set_once({"flow.parallel": "2"}, env=env)
+    pending = choices.read(env=env)["once"]["values"]
+    reply = choices.set_once({**pending, "gapcheck.when": "off"}, env=env)
+    assert reply["changed"] == {"gapcheck.when": {"old": None, "new": "off"}}
+    claimed = choices.claim("run-000001", env=env)
+    assert _answer(claimed, "flow.parallel") == ("2", "one-time")
+    assert _answer(claimed, "gapcheck.when") == ("off", "one-time")
 
 
 def test_invalid_stored_setting_fails_closed(env: dict[str, str]) -> None:
@@ -1069,6 +1092,147 @@ def test_parse_value() -> None:
     assert choices.parse_value("terminal", "kitty -e") == "kitty -e"
     with pytest.raises(choices.InvalidChoiceError):
         choices.parse_value("nope", "x")
+
+
+@pytest.mark.parametrize(("name", "value"), VALID)
+def test_value_text_is_read_back_by_parse_value(name: str, value: object) -> None:
+    assert choices.parse_value(name, choices.value_text(name, value)) == value
+
+
+def test_value_text_keeps_a_comma_in_a_path() -> None:
+    text = choices.value_text("sandbox.read", ["/srv/a,b", "/opt"])
+    assert choices.parse_value("sandbox.read", text) == ["/srv/a,b", "/opt"]
+
+
+def test_writes_report_changed_keys_and_the_commands_that_undo_them(
+    env: dict[str, str],
+) -> None:
+    choices.set_settings(
+        {"shortlist.claude": ["opus@medium"], "app.theme": "light"}, env=env
+    )
+    reply = choices.set_settings(
+        {"app.theme": "dark", "flow.parallel": "2", "shortlist.claude": []}, env=env
+    )
+    assert reply["changed"] == {
+        "app.theme": {"old": "light", "new": "dark"},
+        "flow.parallel": {"old": None, "new": "2"},
+        "shortlist.claude": {"old": ["opus@medium"], "new": []},
+    }
+    assert reply["undo"] == [
+        "emb choices --set app.theme=light --set shortlist.claude=opus@medium",
+        "emb choices --clear flow.parallel",
+    ]
+    same = choices.set_settings({"app.theme": "dark"}, env=env)
+    assert same["changed"] == {}
+    assert same["undo"] == []
+    cleared = choices.clear_settings(["app.theme", "app.autostart"], env=env)
+    assert cleared["changed"] == {"app.theme": {"old": "dark", "new": None}}
+    assert cleared["undo"] == ["emb choices --set app.theme=dark"]
+
+
+def test_undo_is_none_when_the_old_value_left_its_shortlist(
+    env: dict[str, str],
+) -> None:
+    choices.set_settings(
+        {
+            "shortlist.claude": ["opus@medium", "sonnet@high"],
+            "panel.members": ["claude:opus", "claude:sonnet"],
+        },
+        env=env,
+    )
+    choices.set_settings({"shortlist.claude": ["opus@medium"]}, env=env)
+    reply = choices.set_settings({"panel.members": ["claude:opus"]}, env=env)
+    assert reply["changed"] == {
+        "panel.members": {
+            "old": ["claude:opus", "claude:sonnet"],
+            "new": ["claude:opus"],
+        }
+    }
+    assert reply["undo"] is None
+
+
+def test_undo_is_none_when_a_read_folder_is_now_refused(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    folder = tmp_path / "later" / "ember"
+    folder.mkdir(parents=True)
+    choices.set_settings({"sandbox.read": [str(folder)]}, env=env)
+    moved = {**env, "XDG_STATE_HOME": str(folder.parent)}
+    reply = choices.clear_settings(["sandbox.read"], env=moved)
+    assert reply["changed"]["sandbox.read"]["old"] == [str(folder)]
+    assert reply["undo"] is None
+
+
+def test_a_write_that_changes_nothing_has_nothing_to_undo(
+    env: dict[str, str],
+) -> None:
+    choices.set_settings({"app.theme": "dark"}, env=env)
+    _raw(env, "INSERT INTO settings (key, value) VALUES ('provider.fallback', '7')")
+    reply = choices.clear_settings(["app.autostart"], env=env)
+    assert reply["changed"] == {}
+    assert reply["undo"] == []
+
+
+def test_undo_restores_a_shortlist_and_the_row_that_used_it(
+    env: dict[str, str],
+) -> None:
+    before = choices.set_settings(
+        {
+            "shortlist.claude": ["opus@medium", "sonnet@high"],
+            "panel.members": ["claude:opus", "claude:sonnet"],
+        },
+        env=env,
+    )
+    reply = choices.set_settings(
+        {"shortlist.claude": ["opus@medium"], "panel.members": ["claude:opus"]},
+        env=env,
+    )
+    [command] = reply["undo"]
+    pairs = [word.partition("=") for word in shlex.split(command) if "=" in word]
+    restored = choices.set_settings(
+        {name: choices.parse_value(name, text) for name, _, text in pairs}, env=env
+    )
+    assert restored["settings"] == before["settings"]
+
+
+@pytest.mark.parametrize("stored", ["{", "[1]", '"purple"'])
+def test_replacing_an_invalid_stored_value_saves_without_an_undo(
+    env: dict[str, str], stored: str
+) -> None:
+    choices.set_settings({"benchmarks.lead_apps": ["codex"]}, env=env)
+    _raw(
+        env,
+        "UPDATE settings SET value = ? WHERE key = 'benchmarks.lead_apps'",
+        stored,
+    )
+    reply = choices.set_settings({"benchmarks.lead_apps": ["claude"]}, env=env)
+    assert reply["settings"] == {"benchmarks.lead_apps": ["claude"]}
+    assert reply["changed"]["benchmarks.lead_apps"]["new"] == ["claude"]
+    # Text that is not JSON reads as unset, so its undo is a clear.
+    clear = ["emb choices --clear benchmarks.lead_apps"]
+    assert reply["undo"] == (clear if stored == "{" else None)
+
+
+def test_once_writes_report_the_choice_they_replace(env: dict[str, str]) -> None:
+    first = choices.set_once({"flow.parallel": "2"}, env=env, now=T0)
+    assert first["changed"] == {"flow.parallel": {"old": None, "new": "2"}}
+    assert first["undo"] == ["emb choices --clear-once"]
+    second = choices.set_once({"gapcheck.when": "off"}, env=env, now=T0 + 1)
+    assert second["changed"] == {
+        "flow.parallel": {"old": "2", "new": None},
+        "gapcheck.when": {"old": None, "new": "off"},
+    }
+    assert second["undo"] == ["emb choices --once flow.parallel=2"]
+    cleared = choices.clear_once(env=env, now=T0 + 2)
+    assert cleared["changed"] == {"gapcheck.when": {"old": "off", "new": None}}
+    assert cleared["undo"] == ["emb choices --once gapcheck.when=off"]
+
+
+def test_an_expired_once_is_not_reported_as_replaced(env: dict[str, str]) -> None:
+    choices.set_once({"flow.parallel": "2"}, env=env, now=T0)
+    reply = choices.set_once({"gapcheck.when": "off"}, env=env, now=T0 + DAY)
+    assert reply["changed"] == {"gapcheck.when": {"old": None, "new": "off"}}
+    assert reply["undo"] == ["emb choices --clear-once"]
 
 
 def test_reply_is_json_serialisable(env: dict[str, str]) -> None:

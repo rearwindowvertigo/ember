@@ -1,0 +1,10 @@
+{
+  "shortlist.claude": [
+    "opus@medium",
+    "sonnet@high"
+  ],
+  "shortlist.codex": [
+    "gpt-6.1-sol@high",
+    "gpt-6.1-sol-mini@medium"
+  ]
+}

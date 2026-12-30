@@ -1,0 +1,84 @@
+{
+  "models": [
+    {
+      "id": "fable",
+      "label": "fable",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": null,
+      "context_length": null,
+      "prompt_price": null,
+      "completion_price": null,
+      "supports_tools": null,
+      "provider": null,
+      "provider_name": null,
+      "login": null
+    },
+    {
+      "id": "opus",
+      "label": "opus",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": null,
+      "context_length": null,
+      "prompt_price": null,
+      "completion_price": null,
+      "supports_tools": null,
+      "provider": null,
+      "provider_name": null,
+      "login": null
+    },
+    {
+      "id": "sonnet",
+      "label": "sonnet",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": null,
+      "context_length": null,
+      "prompt_price": null,
+      "completion_price": null,
+      "supports_tools": null,
+      "provider": null,
+      "provider_name": null,
+      "login": null
+    },
+    {
+      "id": "haiku",
+      "label": "haiku",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": null,
+      "context_length": null,
+      "prompt_price": null,
+      "completion_price": null,
+      "supports_tools": null,
+      "provider": null,
+      "provider_name": null,
+      "login": null
+    }
+  ],
+  "source": "cache",
+  "fetched_at": 1793520000.0,
+  "reason": null,
+  "integrations": []
+}

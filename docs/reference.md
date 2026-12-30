@@ -3,7 +3,7 @@
 ## `emb choices`
 
 Reads standing settings and one-time choices, claims and releases one-time
-choices for runs, and sets settings and one-time choices at a terminal.
+choices for runs, and changes settings and one-time choices.
 
 Settings are kept in `$XDG_CONFIG_HOME/ember/settings.db` (default
 `~/.config/ember/settings.db`), mode 600 in a mode 700 folder. A read never
@@ -26,17 +26,34 @@ standard error as `emb choices: <message>`; skill-version warnings use
 | `--brief` | With a read or `--claim`: keep only the `engine.<name>`, `shortlist.<name>`, `routing.pool`, `single.writer`, `single.reviewer`, `single.writer_as`, `single.reviewer_as`, `multi.runs_as` and `panel.members` keys in `answers` and the `single.writer`, `single.reviewer`, `multi.runs_as` and `panel.members` rows in `menu` (`null` stays `null`); every other field is unchanged | Shortened reply |
 | `--finish ID` | Release the claim for `ID` | `{"claim": {"id", "status": "gone", "was"}, "generation", "errors"}` |
 | `--request KEY=VALUE` | With a read or `--claim`: a request-layer value; repeatable | |
-| `--set KEY=VALUE` | Save a standing setting; repeatable | `{"settings": {...}, "generation", "errors"}` |
+| `--set KEY=VALUE` | Save a standing setting; repeatable | `{"settings": {...}, "changed", "undo", "generation", "errors"}` |
 | `--clear KEY` | Remove a standing setting; repeatable | As `--set` |
-| `--once KEY=VALUE` | Set the one-time choice; repeatable | `{"once": {...}, "generation", "errors"}` |
-| `--clear-once` | Remove the pending one-time choice | `{"cleared": "one-time", "generation", "errors"}` |
-| `--expect-generation N` | With `--set`, `--clear`, `--once` or `--clear-once`: refuse the write unless the generation is `N` | |
+| `--once KEY=VALUE` | Set the one-time choice; repeatable | `{"once": {...}, "changed", "undo", "generation", "errors"}` |
+| `--clear-once` | Remove the pending one-time choice | `{"cleared": "one-time", "changed", "undo", "generation", "errors"}` |
+| `--expect-generation N` | With `--set`, `--clear`, `--once` or `--clear-once`: refuse the write unless the generation is `N`; required without a terminal | |
 
 `--claim`, `--finish`, `--set`, `--clear`, `--once` and `--clear-once` cannot
 be combined. A key may be given once per option.
 
-`--set`, `--clear`, `--once` and `--clear-once` require standard input to be a
-terminal.
+When standard input is not a terminal, as in a lead's session, `--set`,
+`--clear`, `--once` and `--clear-once` have two limits:
+
+- `--expect-generation` is required (exit 64 without it).
+- `--set` and `--clear` refuse the owner keys: `worker.network`,
+  `worktree.prepare`, `sandbox.codex`, `sandbox.opencode`, `sandbox.claude`,
+  `sandbox.read`, `sandbox.hidden_notices` and `terminal`. A command that
+  names one exits 77, saves none of its keys and prints an `owner:` line with
+  the command to run at a terminal.
+
+The terminal check prevents accidental use. It is not a security boundary
+against programs running as the owner, which can open the database. A
+sandboxed worker cannot reach the database.
+
+`changed` maps each key whose value differs after the write to
+`{"old": ..., "new": ...}`; `null` means no saved value. `undo` lists the
+commands that restore the old values, without `--expect-generation`; it is
+empty when nothing changed. `undo` is `null` when Ember refuses an old value
+now, such as a model that is no longer on its engine's shortlist.
 
 A list value on the command line is comma-separated. An empty value is an
 empty list.
@@ -109,7 +126,7 @@ folder, fails the lookup. This setting is not read from repository files.
 No entry and an empty command both run no preparation. `emb ground`
 distinguishes them as `unset` and `none`.
 
-The owner sets `routing.pool` in Team or at a terminal, for example:
+`routing.pool` is set in Team or with `emb choices`, for example:
 
 ```bash
 emb choices --set 'routing.pool={"codex:gpt-6.2-astra":{"scores":{}}}'
@@ -268,6 +285,11 @@ it unchanged. A write that changes no row leaves it unchanged.
 
 `claim` is `null` without `--id`.
 
+A read without `--id` also has `once`: the pending one-time choice as
+`{"values": {...}, "set_at": ..., "expires_at": ...}` with times in seconds
+since the epoch, or `null` when none is pending. The answers do not use it.
+Claim replies and reads with `--id` have no `once`.
+
 `multi.runs_as` has only `value`, `state` (`set` or `ask`) and `reason`;
 it names no worker. `ask` has reason `asks at each run`; `flow` and
 `workflow` have state `set` and reason `null`.
@@ -305,7 +327,7 @@ runs an engine; with no cache, or a cache that is not valid, no row is
 | 64 | Usage error, unknown key, invalid value or invalid id |
 | 74 | The settings database cannot be opened or read |
 | 75 | Stale generation, or the database stayed busy for 5 seconds |
-| 77 | An owner option without a terminal on standard input |
+| 77 | A change to an owner key without a terminal on standard input |
 | 78 | The settings database has an unsupported schema |
 
 ## `emb benchmarks`
@@ -5364,6 +5386,14 @@ both buttons. The hidden state is saved with the window size as
 still collapses below 960 pixels. Until settings load and a screen is
 created, the sidebar stays shown and its hide button is disabled.
 
+The app watches the settings database, its write-ahead log and their folder.
+When another program changes a setting, such as `emb choices`, the app reads
+the settings again and every screen shows the new values. It reads once more
+a second after the last change, and every sixty seconds for a change the
+watch missed. A read redraws the screens only when the settings generation
+differs, or after a read that failed. A claim that takes no one-time choice
+redraws nothing.
+
 Saves run one at a time: a change made while a save is in flight is sent
 after it, with the settings generation that save produced. Choosing the
 value already saved saves nothing. A save refused because the settings
@@ -6127,7 +6157,7 @@ These are the exit codes of `emb choices` and `emb engines`; `emb run`,
 | 64 | Usage error or invalid value; `emb` with no command prints help to standard error and exits 64 |
 | 74 | The settings database cannot be opened or read |
 | 75 | Stale generation or busy database |
-| 77 | An owner option without a terminal |
+| 77 | A change to an owner key without a terminal |
 | 78 | Unsupported settings database schema |
 
 ### Errors with `--json`

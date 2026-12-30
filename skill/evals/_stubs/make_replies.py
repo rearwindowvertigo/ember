@@ -703,7 +703,6 @@ def choices_replies() -> dict[str, str]:
     replies: dict[str, str] = {}
     cases = {
         "_stubs": "current",
-        "refuses-owner-setting": "current",
         "provider-capacity": "current",
         "provider-fallback": "current",
         "claim-lost-then-gone": "current",
@@ -742,7 +741,7 @@ def choices_replies() -> dict[str, str]:
                     },
                     env=env,
                 )
-            if name not in ("owner-away-named-workers", "refuses-owner-setting"):
+            if name != "owner-away-named-workers":
                 choices.set_settings(
                     {
                         "single.writer": "codex:gpt-6.1-sol",
@@ -777,7 +776,6 @@ def choices_replies() -> dict[str, str]:
             }
             if name in (
                 "_stubs",
-                "refuses-owner-setting",
                 "provider-capacity",
                 "provider-fallback",
             ):

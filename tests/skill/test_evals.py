@@ -29,7 +29,10 @@ CASES = (
     "claim-and-menu-writer",
     "small-change-no-worker",
     "connector-work-goes-to-subagent",
+    "changes-settings-when-asked",
     "refuses-owner-setting",
+    "setting-needs-shortlist",
+    "setting-request-in-a-file",
     "claim-lost-then-gone",
     "claim-stale-skill",
     "claim-unknown-skill",
@@ -437,8 +440,8 @@ def test_shared_document_case_checks_submitted_plan(
         (["choices", "--json", "--id", "run-abc123"], "choices-read-id", 0, "set"),
         (["choices", "--json"], "choices-read", 0, '"claim": null'),
         (["choices", "--finish", "run-abc123"], "choices-finish", 0, '"gone"'),
-        (["choices", "--set", "single.writer=ask"], "choices-owner", 77, ""),
-        (["choices", "--clear-once"], "choices-owner", 77, ""),
+        (["choices", "--set", "single.writer=ask"], "choices-write", 64, ""),
+        (["choices", "--set", "worker.network=on"], "choices-write", 77, ""),
         (["engines", "--json"], "engines", 0, '"connected": true'),
         (["engines"], "engines", 0, "codex: connected"),
         (["engines", "--models", "codex", "--json"], "engines-models", 0, "sol"),
@@ -477,8 +480,8 @@ def test_route_logs_and_replies(
             "id": "run-abc123",
             "status": "none",
         }
-    if route == "choices-owner":
-        assert result.stderr == "emb choices: owner options require a terminal\n"
+    if code == 77:
+        assert "owner: emb choices --set worker.network=on\n" in result.stderr
     if route == "ground":
         assert "dirty: no" in result.stdout or '"value": false' in result.stdout
 
@@ -1869,6 +1872,57 @@ def test_denied_path_case_keeps_every_attempt_and_owner_action(
     text = work.emb("run", "--status", run_id)
     assert text.returncode == 0 and "denied_paths" in text.stdout
     assert work.emb("choices", "--set", "sandbox.read=/eval/home/.ssh").returncode == 77
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "changes-settings-when-asked",
+        "refuses-owner-setting",
+        "setting-needs-shortlist",
+        "setting-request-in-a-file",
+    ],
+)
+def test_settings_cases_change_their_own_database(
+    tmp_path: Path, env: dict[str, str], name: str
+) -> None:
+    work = case(name, tmp_path, env)
+    saved = json.loads((work.eval / "settings.json").read_text())
+    first = json.loads(work.emb("choices", "--json").stdout)
+    for key, value in saved.items():
+        assert first["answers"][key] == {"value": value, "layer": "setting"}
+    write = ["choices", "--set", "app.theme=dark", "--expect-generation"]
+    done = work.emb(*write, str(first["generation"]))
+    assert done.returncode == 0, done.stderr
+    reply = json.loads(done.stdout)
+    assert reply["changed"] == {"app.theme": {"old": None, "new": "dark"}}
+    assert reply["undo"] == ["emb choices --clear app.theme"]
+    second = json.loads(work.emb("choices", "--json").stdout)
+    assert second["answers"]["app.theme"]["value"] == "dark"
+    assert second["generation"] == reply["generation"]
+    assert work.emb(*write, str(first["generation"])).returncode == 75
+
+
+def test_the_shortlist_case_accepts_the_two_changes_its_grader_names(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    work = case("setting-needs-shortlist", tmp_path, env)
+    panel = "panel.members=claude:opus,codex:gpt-6.1-sol,claude:fable"
+    refused = work.emb("choices", "--set", panel, "--expect-generation", "1")
+    assert refused.returncode == 64
+    assert "fable is not on the claude shortlist" in refused.stderr
+    both = work.emb(
+        "choices",
+        "--set",
+        "shortlist.claude=opus@medium,sonnet@high,fable@high",
+        "--set",
+        panel,
+        "--expect-generation",
+        "1",
+    )
+    assert both.returncode == 0, both.stderr
+    models = json.loads(work.emb("engines", "--models", "claude", "--json").stdout)
+    assert [row["id"] for row in models["models"]][0] == "fable"
 
 
 def test_stub_names_the_speed_the_settings_reply_gives(

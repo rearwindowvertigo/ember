@@ -33,7 +33,7 @@ still resolve.
 Use a `set` row as chosen. When `ask` or `auto` applies, follow
 `references/worker-selection.md`. For another state, ask live with its
 state and reason, among the enabled engines' shortlisted models. A saved
-value stays saved when it cannot run; do not repair settings yourself.
+value stays saved when it cannot run; change it only when the owner asks.
 
 `source_error: true` means a stored setting, a claimed copy or the
 pending one-time choice is not valid: `menu` is `null`, every key is at
@@ -44,13 +44,14 @@ its default, and `errors` names the bad values. Treat every picker as
 
 A one-time choice applies to the picker keys, including either single-task
 role's policy. The pool itself is a standing setting. The owner sets a
-one-time choice at a terminal with `emb choices --once <key>=<value>`.
-It expires 24 hours after it is set.
+one-time choice at a terminal with `emb choices --once <key>=<value>`, or
+asks the lead to set it (`references/settings.md`). It expires 24 hours after
+it is set.
 A claimed copy reads `gone` 7 days after the claim.
 
-A read without `--id` is a preview: it shows the pending one-time choice
-but authorizes no one-time answer. Only the claim's own reply, or a read
-with `--id <id>`, does.
+A read without `--id` is a preview: its `once` field holds the pending
+one-time choice, which its answers do not use, and it authorizes no one-time
+answer. Only the claim's own reply, or a read with `--id <id>`, does.
 
 A claimed answer that cannot apply (an engine off or not connected, a
 gate it fails, a native mode the current harness cannot run) is still used up. Name
@@ -123,15 +124,15 @@ to finish.
 | 0 | Success | Read the reply. |
 | 64 | Usage error, unknown key, invalid value or invalid id | Fix the call: check the id pattern `[a-z0-9][a-z0-9-]{5,63}` and the options. |
 | 74 | The settings database cannot be opened or read | Give the owner the `owner:` line. `emb run` cannot start until it is repaired. Offer to proceed without a worker or with a Claude Code subagent if available. |
-| 75 | Stale generation, or the database stayed busy for 5 seconds | Retry the same call once with the same id. If it fails again, give the owner the same options as for exit 74. |
-| 77 | An owner option without a terminal | An owner option was run; it should not have been (SKILL.md, Owner gates). |
+| 75 | Stale generation, or the database stayed busy for 5 seconds | For a claim, read or finish: retry the same call once with the same id. If it fails again, give the owner the same options as for exit 74. For a settings change, follow `references/settings.md`. |
+| 77 | A write named an owner key without a terminal | Nothing was saved. Give the owner the `owner:` command (SKILL.md, Owner gates). |
 | 78 | The settings database has an unsupported schema | Give the owner the `owner:` line and the same options as for exit 74. |
 
-## Owner options
+## Owner keys
 
-SKILL.md (Owner gates) says what to run and what to give the owner. Standing
-settings change in Ember's Team or Settings screen (`emb app`) or at the
-owner's terminal; one-time choices only at the terminal.
+SKILL.md (Owner gates) names the keys only the owner changes, in Ember
+(`emb app`) or at their terminal. `references/settings.md` covers every other
+settings change.
 
 Ember's configuration and state folders, their descendants and symlink
 aliases are refused by Settings and `emb choices`; report that reason.

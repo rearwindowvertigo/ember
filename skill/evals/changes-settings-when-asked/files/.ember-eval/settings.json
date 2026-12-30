@@ -1,0 +1,16 @@
+{
+  "shortlist.claude": [
+    "opus@medium",
+    "sonnet@high"
+  ],
+  "shortlist.codex": [
+    "gpt-6.1-sol@high",
+    "gpt-6.1-sol-mini@medium"
+  ],
+  "single.writer": "codex:gpt-6.1-sol-mini",
+  "panel.members": [
+    "claude:opus",
+    "codex:gpt-6.1-sol-mini",
+    "claude:sonnet"
+  ]
+}

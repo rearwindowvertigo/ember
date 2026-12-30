@@ -330,10 +330,10 @@ owner's list as it is when printed: `emb run --status <run>` prints the
 current one. A failed worker is
 then held for the time the owner set, and a start on a held worker prints
 `WARNING: <worker> is held after <kind> until <time>; starting <engine>
-<model> from the fallback list`. Quote that line to the owner. Never set
-or change the list or the hold time, and never release a hold: both are
-the owner's, on the Team and Engines screens. Without a `report: fallback`
-line, the rules below hold.
+<model> from the fallback list`. Quote that line to the owner. Change the
+list or the hold time only when the owner asks for that change. Never
+release a hold: the owner does that on the Engines screen. Without a
+`report: fallback` line, the rules below hold.
 
 Never switch workers silently. Only a Codex `usage_limit` permits offering
 OpenCode in the next worker question.
