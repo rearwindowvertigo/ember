@@ -244,7 +244,10 @@ def status_stderr(core: Core, warnings: str, run: record.Run) -> str:
         lines.append(core.status_next)
     if core.step(run, session_state="live")[0] in ("failed", "owner"):
         report = exits.report(
-            run.last_exit or 0, steps.shown_variant(run)[0], **run.to_json()
+            run.last_exit or 0,
+            steps.shown_variant(run)[0],
+            **run.to_json(),
+            run=run.id,
         )
         if report:
             lines.append(report)
@@ -389,7 +392,7 @@ def provider_replies() -> dict[str, str]:
                 return text.replace(saved_brief, "{{TASK_FILE}}")
 
             code = core.execute(fail)
-            report = exits.report(code, variant, **run.to_json())
+            report = exits.report(code, variant, **run.to_json(), run=run.id)
             if report:
                 core._warn(report)
             prefix = f"provider-{variant.replace('_', '-')}/files/.ember-eval/replies/"

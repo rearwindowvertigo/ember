@@ -325,17 +325,18 @@ The owner can set a fallback list on the Team screen. When an entry
 applies, exit 73 prints `report: fallback; ...` and the `next:` line holds
 the close of the failed run and the start of the fallback worker. Run that
 line as printed, without a worker question, and tell the owner which model
-failed, with which error and which model runs now. The line follows the
-owner's list as it is when printed: `emb run --status <run>` prints the
-current one. A failed worker is held for the time the owner set, unless
-that is `0`. The turn's end then prints `WARNING: <worker> is held after
-<kind> until <time>`: tell the owner what is held and until when. A start
-on a held worker prints
-`WARNING: <worker> is held after <kind> until <time>; starting <engine>
-<model> from the fallback list`. Quote that line to the owner. Change the
-list or the hold time only when the owner asks for that change. Never
-release a hold: the owner does that on the Engines screen. Without a
-`report: fallback` line, the rules below hold.
+failed, with which error and which model runs now. While an `owner:` line
+waits for an answer, no `next:` line is printed and the report says to wait:
+start no worker before the answer. The `next:` line follows the owner's
+list as it is when printed: `emb run --status <run>` prints the current
+one. A failed worker is held for the time the owner set, unless that is
+`0`. The turn's end then prints `WARNING: <worker> is held after <kind>
+until <time>`: tell the owner what is held and until when. A start on a
+held worker prints `WARNING: <worker> is held after <kind> until <time>;
+starting <engine> <model> from the fallback list`. Quote that line to the
+owner. Change the list or the hold time only when the owner asks for that
+change. Never release a hold: the owner does that on the Engines screen.
+Without a `report: fallback` line, the rules below hold.
 
 Never switch workers silently. Only a Codex `usage_limit` permits offering
 OpenCode in the next worker question.

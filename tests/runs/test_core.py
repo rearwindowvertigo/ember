@@ -7449,6 +7449,49 @@ def _provider_failure(
     return record.load(_run_id(out), env), err.splitlines()
 
 
+def test_the_fallback_report_waits_for_a_pending_owner_action(
+    tmp_path: Path,
+    env: dict[str, str],
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = Path(env["HOME"]) / ".toolchain"
+    folder.mkdir()
+    monkeypatch.setattr(sandbox, "require", lambda *args, **kwargs: None)
+    driver = _driver(env)
+    monkeypatch.setattr(engines, "load_driver", lambda name, env=None: driver)
+    choices.set_settings(
+        {"sandbox.claude": "on", "provider.fallback": ["codex:gpt-5"]}, env=env
+    )
+    denial = f"Permission denied: '{folder}/python'"
+    brief = _brief(tmp_path, f"Task\n@write work.txt w\n@provider limited; {denial}\n")
+    start = ["run", "--engine", "claude", "--dir", str(repo), "--task-file", brief]
+    assert main(start, env=env) == 73
+    out, err = capsys.readouterr()
+    run_id = _run_id(out)
+    (owner,) = record.load(run_id, env).owner_wait
+    lines = err.splitlines()
+    assert owner in lines
+    assert not any(line.startswith("next:") for line in lines)
+    waiting = lines[-1]
+    assert waiting.startswith("report: fallback; wait for the answer to the owner: ")
+    assert waiting.endswith(f"check emb run --status {run_id} for the next step")
+
+    def status() -> list[str]:
+        """Return the standard error lines of `emb run --status`."""
+        assert main(["run", "--status", run_id], env=env) == 0
+        return capsys.readouterr().err.splitlines()
+
+    assert status() == [owner, waiting]
+    assert main(["run", "--answered", run_id], env=env) == 0
+    capsys.readouterr()
+    fallback, report = status()
+    assert fallback.startswith(f"next: emb run --close {run_id}, then emb run ")
+    assert f"--fallback-from {run_id}" in fallback
+    assert report == exits.report(73, "fallback")
+
+
 def test_a_provider_failure_holds_the_engine_and_names_the_fallback_start(
     tmp_path: Path, env: dict[str, str], repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
