@@ -168,6 +168,45 @@ def test_capacity_report_says_when_automatic_retries_are_off() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("variant", "expected"),
+    [
+        (
+            "usage_limit",
+            "usage_limit; wait for the answer to the owner: line before a retry; "
+            "another worker or model needs the owner's answer; OpenCode may be "
+            "offered",
+        ),
+        (
+            "fallback",
+            "fallback; wait for the answer to the owner: line and start no worker "
+            "before it; tell the owner which model failed, with which error and, "
+            "when a WARNING: line says it, until when the failed model is held; "
+            "once the answer is recorded, check emb run --status codex-1 for the "
+            "next step",
+        ),
+    ],
+)
+def test_a_pending_owner_action_comes_before_a_retry_or_a_fallback(
+    variant: str, expected: str
+) -> None:
+    waiting = exits.report(
+        73, variant, run="codex-1", owner_wait=["owner: do something"]
+    )
+    assert waiting == "report: " + expected
+    assert exits.report(73, variant, owner_wait=[]) == exits.report(73, variant)
+    assert exits.report(73, variant) != waiting
+
+
+@pytest.mark.parametrize("variant", ["capacity", "outage", "starting", "uncertain"])
+def test_other_provider_reports_do_not_change_with_an_owner_action(
+    variant: str,
+) -> None:
+    assert exits.report(73, variant, owner_wait=["owner: x"]) == exits.report(
+        73, variant
+    )
+
+
 @pytest.mark.parametrize("variant", exits.LINES[69])
 def test_unavailable_reports_only_before_a_turn(variant: str) -> None:
     assert exits.report(69, variant) == exits.report(69)

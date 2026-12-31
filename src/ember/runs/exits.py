@@ -203,7 +203,8 @@ def report(code: int, variant: str | None = None, **context: object) -> str | No
     Args:
         code: The exit code.
         variant: The recorded exit variant.
-        **context: Placeholder values, plus turn and read_only when known.
+        **context: Placeholder values, plus turn, read_only, capacity_retries
+            and owner_wait when known.
 
     Returns:
         The report line, or None when this exit carries no report.
@@ -224,7 +225,7 @@ def report(code: int, variant: str | None = None, **context: object) -> str | No
         )
     elif code == PROVIDER_ERROR:
         retries = "are off" if context.get("capacity_retries") == 0 else "have stopped"
-        text = {
+        reports = {
             "capacity": f"capacity; automatic retries {retries}; offer only a retry "
             "with the same model and effort once capacity returns; offer no other "
             "model, engine, subagent or work by the lead",
@@ -245,7 +246,21 @@ def report(code: int, variant: str | None = None, **context: object) -> str | No
                 "model and effort once it clears; offer no other model, engine, "
                 "subagent or work by the lead",
             ),
-        }.get(variant or "outage")
+        }
+        if context.get("owner_wait"):
+            # These two let the lead act without a question, but no `next:` line
+            # is printed and nothing starts before the owner answers.
+            reports |= {
+                "usage_limit": "usage_limit; wait for the answer to the owner: line "
+                "before a retry; another worker or model needs the owner's answer; "
+                "OpenCode may be offered",
+                "fallback": "fallback; wait for the answer to the owner: line and "
+                "start no worker before it; tell the owner which model failed, "
+                "with which error and, when a WARNING: line says it, until when "
+                "the failed model is held; once the answer is recorded, "
+                "check emb run --status {run} for the next step",
+            }
+        text = reports.get(variant or "outage")
     elif (
         code == INTERRUPTED
         and variant in (None, "*", "retry", "complete")

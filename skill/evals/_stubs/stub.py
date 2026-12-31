@@ -1052,7 +1052,8 @@ def status_errors(
     if line and not listing:
         lines.append(line)
     if step in ("owner", "failed"):
-        report = exits.report(run.get("last_exit") or 0, run_variant(run), **run)
+        context = {**run, "run": run["id"]}
+        report = exits.report(run.get("last_exit") or 0, run_variant(run), **context)
         if report:
             lines.append(report)
     return "".join(f"{text}\n" for text in lines)

@@ -1674,7 +1674,9 @@ have no report line. Report lines are not translated or configurable.
 | 73, `capacity`, `provider.capacity_retries` is `0` | `report: capacity; automatic retries are off; offer only a retry with the same model and effort once capacity returns; offer no other model, engine, subagent or work by the lead` |
 | 73, `outage` | `report: outage; offer only a retry with the same model and effort once it clears; offer no other model, engine, subagent or work by the lead` |
 | 73, `usage_limit` | `report: usage_limit; a retry on the same worker needs no question; another worker or model needs the owner's answer; OpenCode may be offered` |
+| 73, `usage_limit`, an `owner:` line waits for an answer | `report: usage_limit; wait for the answer to the owner: line before a retry; another worker or model needs the owner's answer; OpenCode may be offered` |
 | 73, a fallback entry applies | `report: fallback; the owner's fallback list names the worker of the next: line; run that line without a question; tell the owner which model failed, with which error, which model runs now and, when a WARNING: line says it, until when the failed model is held` |
+| 73, a fallback entry applies, an `owner:` line waits for an answer | `report: fallback; wait for the answer to the owner: line and start no worker before it; tell the owner which model failed, with which error and, when a WARNING: line says it, until when the failed model is held; once the answer is recorded, check emb run --status <run> for the next step` |
 | 73, an engine that ended | `report: outage; the engine ended; offer only a new run with the same model and effort once it clears; offer no other model, engine, subagent or work by the lead` |
 | 73 or 74, `uncertain` | `report: retry delivery is uncertain; do not send again before inspecting the session; then offer only a retry with the same model and effort; offer no other model, engine, subagent or work by the lead` |
 | 74, default, `retry` or `complete`, editing run | `report: interrupted; partial edits may be committed on <branch>` |
@@ -1761,7 +1763,9 @@ with the saved brief, `--fallback-from <run>`, the run's read paths,
 trailers and claim, and `--read-only` for a read-only run. An editing run
 that has commits or continues another run adds `--continue-run <run>`. The
 `report:` line tells the lead to run that line without a question and to
-tell the owner which model failed and which runs now. An uncertain resend,
+tell the owner which model failed and which runs now. While an `owner:`
+line waits for an answer, no `next:` line is printed, and the `report:`
+line says to wait for that answer. An uncertain resend,
 a later turn, and a run that a flow, a panel or a gap check started keep
 the lines of their own exit. The run's `last_variant` keeps the failure's
 own variant; `emb run --status` prints the fallback lines for an open

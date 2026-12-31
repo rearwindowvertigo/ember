@@ -1192,7 +1192,10 @@ def _run_run(args: argparse.Namespace, env: Mapping[str, str] | None) -> int:
             step, _ = core.step(run)
             if step in ("failed", "owner"):
                 text = exits.report(
-                    run.last_exit or 0, steps.shown_variant(run)[0], **run.to_json()
+                    run.last_exit or 0,
+                    steps.shown_variant(run)[0],
+                    **run.to_json(),
+                    run=run.id,
                 )
                 if text:
                     print(text, file=sys.stderr)
