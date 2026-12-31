@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.1](https://github.com/rearwindowvertigo/ember/compare/v0.44.0...v0.44.1) (2026-12-31)
+
+
+### Fixed
+
+* **runs:** report a pending owner action before a retry or a fallback ([57682a0](https://github.com/rearwindowvertigo/ember/commit/57682a0f943cae46db3ab5bfd35e9e57642547fe)), refs [#438](https://github.com/rearwindowvertigo/ember/issues/438)
+
 ## [0.44.0](https://github.com/rearwindowvertigo/ember/compare/v0.43.0...v0.44.0) (2026-12-31)
 
 
