@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.44.0](https://github.com/rearwindowvertigo/ember/compare/v0.43.0...v0.44.0) (2026-12-31)
+
+
+### Added
+
+* **app:** show settings changed outside the app ([12e9084](https://github.com/rearwindowvertigo/ember/commit/12e90845d5322b825f6f3ae4929a9c40e1a323d2)), refs [#435](https://github.com/rearwindowvertigo/ember/issues/435)
+* **choices:** let the lead change settings when the owner asks ([3ff9bf5](https://github.com/rearwindowvertigo/ember/commit/3ff9bf5618b80055472fcca88b16e2ecdffaa065)), refs [#435](https://github.com/rearwindowvertigo/ember/issues/435)
+
+
+### Fixed
+
+* **runs:** print the facts the lead tells the owner ([755beb9](https://github.com/rearwindowvertigo/ember/commit/755beb928c37df8be911295bc39ca4083047ffb0)), refs [#435](https://github.com/rearwindowvertigo/ember/issues/435)
+
 ## [0.43.0](https://github.com/rearwindowvertigo/ember/compare/v0.42.0...v0.43.0) (2026-12-21)
 
 
