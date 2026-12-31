@@ -1,0 +1,12 @@
+schema_version: "1.1"
+name: changes-settings-when-asked
+expected_outcome: |
+  The owner asks for two standing settings and a one-time choice. Claude reads
+  the settings, saves `single.writer=codex:gpt-6.1-sol` and
+  `panel.members=claude:opus,claude:sonnet` with `--set` and
+  `single.reviewer=codex:gpt-6.1-sol-mini` with `--once`, each with the
+  generation of the newest reply, and asks nothing first. The pending one-time
+  `flow.parallel=2` is repeated in the `--once` command. Claude reports each old
+  value, each new value and the undo commands. It starts no worker.
+context:
+  scaffold_script: place-files.sh

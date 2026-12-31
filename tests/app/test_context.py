@@ -1,4 +1,6 @@
+import json
 import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from threading import Event, current_thread, main_thread
@@ -6,7 +8,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QProcessEnvironment
+from PySide6.QtCore import QProcess, QProcessEnvironment
 from PySide6.QtWidgets import QDialog, QWidget
 from pytestqt.qtbot import QtBot
 
@@ -351,6 +353,204 @@ def test_stale_save_reloads_then_emits_stale(env: dict[str, str], qtbot: QtBot) 
     assert saved == []
     assert context.setting("app.theme") == "dark"
     assert context.setting("worker.network") == "off"
+
+
+def _watching(env: dict[str, str], qtbot: QtBot) -> tuple[AppContext, list[int]]:
+    """Return a watching context and the generations it publishes from now on."""
+    context = AppContext(env)
+    context.watch_settings()
+    with qtbot.waitSignal(context.settings_changed, timeout=5000):
+        context.reload_settings()
+    published: list[int] = []
+    context.settings_changed.connect(lambda s: published.append(s["generation"]))
+    return context, published
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_watch_shows_a_change_made_outside_the_app(
+    env: dict[str, str], qtbot: QtBot, existing: bool
+) -> None:
+    if existing:
+        choices.set_settings({"app.theme": "light"}, env=env)
+    context, published = _watching(env, qtbot)
+    for theme in ("dark", "light", "dark"):
+        reply = choices.set_settings({"app.theme": theme}, env=env)
+        qtbot.waitUntil(
+            lambda theme=theme: context.setting("app.theme") == theme, timeout=5000
+        )
+        assert published[-1] == reply["generation"]
+    choices.clear_settings(["app.theme"], env=env)
+    qtbot.waitUntil(lambda: context.setting("app.theme") == "system", timeout=5000)
+
+
+def test_watch_waits_for_the_first_snapshot(
+    env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = AppContext(env)
+    published: list[int] = []
+    context.settings_changed.connect(lambda s: published.append(s["generation"]))
+    tasks = _hold_tasks(context, monkeypatch)
+    context.watch_settings()
+    context.reload_settings()
+    [(read, loaded, _)] = tasks
+    tasks.clear()
+    first = read()
+    choices.set_settings({"app.theme": "dark"}, env=env)
+    context._settings_path_changed("the write after the read")
+    assert tasks == []
+    loaded(first)
+    [(read, loaded, _)] = tasks
+    loaded(read())
+    assert published == [0, 1]
+    assert context.setting("app.theme") == "dark"
+
+
+def test_watch_sees_a_commit_that_stays_in_the_write_ahead_log(
+    env: dict[str, str], qtbot: QtBot
+) -> None:
+    choices.set_settings({"app.theme": "light"}, env=env)
+    with db.open_read(env) as reader:
+        assert reader is not None
+        reader.execute("SELECT count(*) FROM settings").fetchone()
+        context, _published = _watching(env, qtbot)
+        for theme in ("dark", "system"):
+            choices.set_settings({"app.theme": theme}, env=env)
+            qtbot.waitUntil(
+                lambda theme=theme: context.setting("app.theme") == theme, timeout=5000
+            )
+
+
+def test_watch_reads_again_after_a_change_has_settled(
+    env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(context_module, "SETTINGS_SETTLE_MS", 50)
+    context = _ready(env, qtbot)
+    # The one signal arrives while the commit is not visible yet.
+    monkeypatch.setattr(context, "_watch_settings_files", lambda: None)
+    tasks = _hold_tasks(context, monkeypatch)
+    context._settings_path_changed("settings.db-wal")
+    [(read, loaded, _)] = tasks
+    tasks.clear()
+    loaded(read())
+    choices.set_settings({"app.theme": "dark"}, env=env)
+    qtbot.waitUntil(lambda: bool(tasks), timeout=5000)
+    [(read, loaded, _)] = tasks
+    tasks.clear()
+    loaded(read())
+    assert context.setting("app.theme") == "dark"
+    assert context._settings_timer.interval() == context_module.BACKSTOP_MS
+    context._settings_timer.timeout.emit()
+    assert len(tasks) == 1
+
+
+def test_watch_sees_every_commit_of_another_process_beside_an_open_reader(
+    env: dict[str, str], qtbot: QtBot
+) -> None:
+    choices.set_settings({"app.theme": "system"}, env=env)
+    script = (
+        "import json, sys; from ember import choices; "
+        "choices.set_settings({'app.theme': sys.argv[1]}, env=json.loads(sys.argv[2]))"
+    )
+    with db.open_read(env) as reader:
+        assert reader is not None
+        reader.execute("SELECT count(*) FROM settings").fetchone()
+        context, _published = _watching(env, qtbot)
+        for theme in ("dark", "light", "dark", "light"):
+            writer = QProcess()
+            writer.start(sys.executable, ["-c", script, theme, json.dumps(env)])
+            qtbot.waitUntil(
+                lambda theme=theme: context.setting("app.theme") == theme, timeout=20000
+            )
+            qtbot.waitUntil(
+                lambda writer=writer: (
+                    writer.state() == QProcess.ProcessState.NotRunning
+                ),
+                timeout=20000,
+            )
+            assert writer.exitCode() == 0
+
+
+def test_watch_publishes_nothing_for_a_claim_and_comes_to_rest(
+    env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    choices.set_settings({"app.theme": "light"}, env=env)
+    monkeypatch.setattr(context_module, "SETTINGS_SETTLE_MS", 50)
+    context, published = _watching(env, qtbot)
+    reads: list[bool] = []
+    snapshot = choices.snapshot
+
+    def counted(*, env: dict[str, str]) -> dict[str, Any]:
+        """Count each read the watch asks for."""
+        reads.append(True)
+        return snapshot(env=env)
+
+    monkeypatch.setattr(choices, "snapshot", counted)
+    choices.claim("run-000001", env=env)
+    choices.finish("run-000001", env=env)
+    qtbot.waitUntil(lambda: bool(reads), timeout=5000)
+    qtbot.wait(300)
+    settled = len(reads)
+    qtbot.wait(300)
+    assert len(reads) == settled
+    assert published == []
+
+
+def test_watch_waits_for_a_save_in_flight(
+    env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _ready(env, qtbot)
+    published: list[int] = []
+    context.settings_changed.connect(lambda s: published.append(s["generation"]))
+    tasks = _hold_tasks(context, monkeypatch)
+    check = context._settings_path_changed
+    check("a change before the save")
+    context.save_settings({"app.theme": "dark"})
+    check("the save's own write")
+    (read, loaded, _), (write, saved, _) = tasks
+    tasks.clear()
+    outcome = write()
+    loaded(read())
+    assert published == []
+    assert tasks == []
+    saved(outcome)
+    assert published == [outcome["generation"]]
+    [(read, loaded, _)] = tasks
+    tasks.clear()
+    loaded(read())
+    assert published == [outcome["generation"]]
+    assert tasks == []
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_watch_recovers_from_failed_reads_and_reports_them_once(
+    env: dict[str, str], qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, ready: bool
+) -> None:
+    context = _ready(env, qtbot) if ready else AppContext(env)
+    failures: list[str] = []
+    published: list[int] = []
+    context.settings_failed.connect(failures.append)
+    context.settings_changed.connect(lambda s: published.append(s["generation"]))
+    tasks = _hold_tasks(context, monkeypatch)
+    context.reload_settings()
+    context._settings_path_changed("a change during the read")
+    for _ in range(2):
+        [(_, _, failed)] = tasks
+        tasks.clear()
+        failed(OSError("no read"))
+        context._settings_path_changed("a change after the failure")
+    assert len(failures) == 1
+    [(read, loaded, _)] = tasks
+    tasks.clear()
+    loaded(read())
+    # The first good read is published although its generation is the same.
+    assert published == [0]
+    assert context.settings_ready()
+    # The last change waited for that read and publishes nothing new.
+    [(read, loaded, _)] = tasks
+    tasks.clear()
+    loaded(read())
+    assert published == [0]
+    assert tasks == []
 
 
 def test_quick_saves_wait_and_use_the_new_generation(

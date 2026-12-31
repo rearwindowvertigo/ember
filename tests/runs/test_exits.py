@@ -99,9 +99,9 @@ REPORTS = [  # noqa: E501
     (
         73,
         "capacity",
-        "capacity; retries exhausted; offer only a retry with the same model "
-        "and effort once capacity returns; offer no other model, engine, "
-        "subagent or work by the lead",
+        "capacity; automatic retries have stopped; offer only a retry with the "
+        "same model and effort once capacity returns; offer no other model, "
+        "engine, subagent or work by the lead",
     ),
     (
         73,
@@ -154,6 +154,17 @@ REPORTS = [  # noqa: E501
 def test_report_lines(code: int, variant: str | None, expected: str) -> None:
     assert exits.report(code, variant, branch="worker", worktree="/worktree") == (
         "report: " + expected
+    )
+
+
+def test_capacity_report_says_when_automatic_retries_are_off() -> None:
+    assert exits.report(73, "capacity", capacity_retries=2) == exits.report(
+        73, "capacity"
+    )
+    assert exits.report(73, "capacity", capacity_retries=0) == (
+        "report: capacity; automatic retries are off; offer only a retry with "
+        "the same model and effort once capacity returns; offer no other model, "
+        "engine, subagent or work by the lead"
     )
 
 

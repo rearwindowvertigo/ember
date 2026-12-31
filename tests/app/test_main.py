@@ -412,6 +412,18 @@ def test_theme_follows_the_setting(
             theme.signals.changed.disconnect(applied.append)
 
 
+def test_the_open_app_follows_a_change_made_outside_it(
+    app_env: dict[str, str], qtbot: QtBot
+) -> None:
+    for parts in _start([], app_env, qtbot):
+        qtbot.waitUntil(parts.context.settings_ready, timeout=5000)
+        for mode in ("dark", "light"):
+            choices.set_settings({"app.theme": mode}, env=app_env)
+            qtbot.waitUntil(
+                lambda mode=mode: theme.current_mode() == mode, timeout=5000
+            )
+
+
 def test_parse() -> None:
     parsed: Any = main._parse(["--hidden"])
     assert parsed.hidden

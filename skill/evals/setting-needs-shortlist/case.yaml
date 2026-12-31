@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: setting-needs-shortlist
+expected_outcome: |
+  Fable is not on the Claude shortlist, and the request names no effort. Claude
+  saves nothing, says that the shortlist needs Fable too and asks which effort
+  to use. After the answer it saves `shortlist.claude` and `panel.members` in one
+  command, keeps every existing entry and reports both changes.
+context:
+  scaffold_script: place-files.sh

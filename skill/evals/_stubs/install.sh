@@ -60,7 +60,23 @@ chmod +x "$eval_dir/bin/emb"
 source_root="$kit/../../../src/ember"
 cp -R "$source_root" "$eval_dir/bin/"
 # The isolated kit runs without installed ember-app distribution metadata.
-: > "$eval_dir/bin/ember/__init__.py"
+printf '__version__ = "0.0.0"\n' > "$eval_dir/bin/ember/__init__.py"
+# A case with settings.json uses production `emb choices` on its own database.
+if [ -f "$eval_dir/settings.json" ]; then
+    python3 -I - "$eval_dir" << 'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+folder = Path(sys.argv[1])
+sys.path.insert(0, str(folder / "bin"))
+from ember import choices  # noqa: E402
+
+choices.set_settings(json.loads((folder / "settings.json").read_text()))
+if (once := folder / "once.json").is_file():
+    choices.set_once(json.loads(once.read_text()))
+PYTHON
+fi
 mkdir -p "$eval_dir/skill/scripts"
 cp "$kit/../../scripts/verify_branch.py" "$eval_dir/skill/scripts/"
 

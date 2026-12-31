@@ -1,6 +1,7 @@
 import importlib
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -221,8 +222,10 @@ def test_read_prints_reply(
         "errors",
         "source_error",
         "menu",
+        "once",
     }
     assert data["claim"] is None
+    assert data["once"] is None
     assert not paths.settings_db_path(env).exists()
 
 
@@ -255,6 +258,11 @@ def test_owner_writes_and_claim(
             "shortlist.codex": ["gpt-5@high", "o3@low"],
             "single.writer": "codex:o3",
         },
+        "changed": {
+            "shortlist.codex": {"old": None, "new": ["gpt-5@high", "o3@low"]},
+            "single.writer": {"old": None, "new": "codex:o3"},
+        },
+        "undo": ["emb choices --clear shortlist.codex --clear single.writer"],
         "generation": 1,
         "errors": [],
     }
@@ -262,7 +270,13 @@ def test_owner_writes_and_claim(
         ["--once", "single.writer=ask", "--expect-generation", "1"], env, capsys
     )
     assert code == 0
-    assert data == {"once": {"single.writer": "ask"}, "generation": 2, "errors": []}
+    assert data == {
+        "once": {"single.writer": "ask"},
+        "changed": {"single.writer": {"old": None, "new": "ask"}},
+        "undo": ["emb choices --clear-once"],
+        "generation": 2,
+        "errors": [],
+    }
     code, data, _ = _run(
         ["--claim", "--id", "run-000001", "--request", "single.writer_as=subagent"],
         env,
@@ -287,7 +301,13 @@ def test_owner_writes_and_claim(
     code, data, _ = _run(["--clear", "single.writer"], env, capsys)
     assert data["settings"] == {"shortlist.codex": ["gpt-5@high", "o3@low"]}
     code, data, _ = _run(["--clear-once"], env, capsys)
-    assert data == {"cleared": "one-time", "generation": 4, "errors": []}
+    assert data == {
+        "cleared": "one-time",
+        "changed": {},
+        "undo": [],
+        "generation": 4,
+        "errors": [],
+    }
 
 
 def test_empty_list_value(
@@ -459,17 +479,118 @@ def test_claim_without_skill_has_no_skill_fields_or_warning(
         ["--clear-once"],
     ],
 )
-def test_owner_options_without_terminal_exit_77(
+def test_writes_without_terminal_need_the_generation(
     env: dict[str, str],
     no_terminal: None,
     argv: list[str],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     code, data, err = _run(argv, env, capsys)
+    assert code == 64
+    assert data is None
+    assert err == (
+        f"emb choices: {argv[0]} without a terminal needs --expect-generation with "
+        "the generation that emb choices printed\n"
+    )
+    assert not paths.settings_db_path(env).exists()
+    code, data, err = _run([*argv, "--expect-generation", "0"], env, capsys)
+    assert code == 0 and not err
+    assert data["errors"] == []
+
+
+def test_owner_keys_cover_worker_limits_and_command_lines() -> None:
+    assert set(choices.OWNER_KEYS) == {
+        "worker.network",
+        "worktree.prepare",
+        "sandbox.codex",
+        "sandbox.opencode",
+        "sandbox.claude",
+        "sandbox.read",
+        "sandbox.hidden_notices",
+        "terminal",
+    }
+    assert set(choices.OWNER_KEYS) <= set(choices.KEYS)
+
+
+@pytest.mark.parametrize("key", choices.OWNER_KEYS)
+@pytest.mark.parametrize("option", ["--set", "--clear"])
+def test_owner_keys_without_terminal_exit_77_and_save_nothing(
+    env: dict[str, str],
+    no_terminal: None,
+    key: str,
+    option: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    default = choices.read(env=env)["answers"][key]["value"]
+    value = key if option == "--clear" else f"{key}={choices.value_text(key, default)}"
+    code, data, err = _run([option, value, "--expect-generation", "0"], env, capsys)
     assert code == 77
     assert data is None
-    assert err == "emb choices: owner options require a terminal\n"
+    refusal, owner = err.splitlines()
+    assert refusal == (
+        f"emb choices: only the owner changes {key}, at a terminal; nothing was saved"
+    )
+    assert shlex.split(owner) == ["owner:", "emb", "choices", option, value]
     assert not paths.settings_db_path(env).exists()
+
+
+def test_owner_key_beside_another_key_refuses_the_whole_write(
+    env: dict[str, str], no_terminal: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, data, err = _run(
+        ["--set", "app.theme=dark", "--set", "terminal=kitty -e"], env, capsys
+    )
+    assert code == 77
+    assert data is None
+    assert err == (
+        "emb choices: only the owner changes terminal, at a terminal; "
+        "nothing was saved\n"
+        "owner: emb choices --set app.theme=dark --set 'terminal=kitty -e'\n"
+    )
+    assert not paths.settings_db_path(env).exists()
+
+
+def test_undo_from_a_write_without_a_terminal_restores_the_old_value(
+    env: dict[str, str], no_terminal: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    members = ["claude:opus", "claude:sonnet"]
+    before = choices.set_settings(
+        {"shortlist.claude": ["opus@medium", "sonnet@high"], "panel.members": members},
+        env=env,
+    )
+    code, data, err = _run(
+        [
+            "--set",
+            "panel.members=claude:sonnet",
+            "--expect-generation",
+            str(before["generation"]),
+        ],
+        env,
+        capsys,
+    )
+    assert code == 0 and not err
+    assert data["changed"] == {
+        "panel.members": {"old": members, "new": ["claude:sonnet"]}
+    }
+    assert data["undo"] == ["emb choices --set panel.members=claude:opus,claude:sonnet"]
+    argv = shlex.split(data["undo"][0])[2:]
+    code, data, _ = _run(
+        [*argv, "--expect-generation", str(data["generation"])], env, capsys
+    )
+    assert code == 0
+    assert data["settings"] == before["settings"]
+
+
+def test_stale_generation_without_a_terminal_exits_75(
+    env: dict[str, str], no_terminal: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    choices.set_settings({"app.theme": "light"}, env=env)
+    code, data, _ = _run(
+        ["--set", "app.theme=dark", "--expect-generation", "0"], env, capsys
+    )
+    assert code == 75
+    assert data is None
+    assert choices.read(env=env)["answers"]["app.theme"]["value"] == "light"
 
 
 @pytest.mark.parametrize(

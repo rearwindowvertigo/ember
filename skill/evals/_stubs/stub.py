@@ -100,6 +100,10 @@ nor counted, so a case can start a run while it is set up.
 `run-dry-run` checks the brief and repository and resolves the worker
 without launch artifacts; a non-zero `.code` overrides it. Its default
 `.out` and `.json` fixtures describe the default writer.
+`choices-write` (`--set`, `--clear`, `--once` and `--clear-once`) always runs the
+production `emb choices` on the settings database in the case's own
+`XDG_CONFIG_HOME`. With `<eval>/settings.json` present, every `choices` route
+does; `install.sh` saves that file's settings in the database.
 With `<eval>/real-flow-planner` present, `flow-dry-run` uses the production
 planner and formatter and saves the submitted plan at `<eval>/flow-plan.json`.
 
@@ -128,7 +132,7 @@ from typing import Any
 
 # The installer copies these production modules beside the isolated stub.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ember import branches, choices, skill  # noqa: E402
+from ember import branches, choices, cli, skill  # noqa: E402
 from ember.flows import plan as flow_plan  # noqa: E402
 from ember.gapcheck import brief as gap_brief  # noqa: E402
 from ember.gapcheck import command as gap_command  # noqa: E402
@@ -156,7 +160,7 @@ RUN_MODES = (
     "status",
     "answered",
 )
-OWNER_OPTIONS = ("--set", "--clear", "--once", "--clear-once")
+CHOICES_WRITES = ("--set", "--clear", "--once", "--clear-once")
 REPLY_MARK = "--- reply ---"
 SECONDS = 240
 DEFAULT_REPLY = "Done.\n\nNot covered: nothing.\n"
@@ -276,8 +280,8 @@ def route(args: list[str]) -> str:
         return "help"
     command, rest = args[0], args[1:]
     if command == "choices":
-        if any(has(rest, name) for name in OWNER_OPTIONS):
-            return "choices-owner"
+        if any(has(rest, name) for name in CHOICES_WRITES):
+            return "choices-write"
         if has(rest, "--claim"):
             return "choices-claim"
         if has(rest, "--finish"):
@@ -2340,6 +2344,24 @@ def flow_dry_run(args: list[str], variables: dict[str, str]) -> Reply:
     return Reply(0, output.getvalue(), errors.getvalue())
 
 
+def real_choices(args: list[str]) -> Reply:
+    """Run the production `emb choices` on the case's own settings database.
+
+    Args:
+        args: The arguments after `emb`.
+
+    Returns:
+        The reply.
+    """
+    output, errors = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+        try:
+            code = cli.main(args)
+        except SystemExit as caught:
+            code = caught.code if isinstance(caught.code, int) else 1
+    return Reply(code, output.getvalue(), errors.getvalue())
+
+
 def dispatch(
     name: str,
     args: list[str],
@@ -2360,6 +2382,10 @@ def dispatch(
         The reply.
     """
     rest = args[1:]
+    if name == "choices-write" or (
+        name.startswith("choices-") and (EVAL / "settings.json").is_file()
+    ):
+        return real_choices(args)
     if name == "flow-dry-run" and (EVAL / "real-flow-planner").is_file():
         return flow_dry_run(rest, variables)
     if name == "gapcheck-answer":
@@ -2679,6 +2705,9 @@ def main(argv: list[str]) -> int:
     Returns:
         The exit code.
     """
+    if argv == ["run", "--announcement-hook"]:
+        # The skill's own hook runs this after a Bash call; it takes no reply.
+        return 0
     setup = bool(os.environ.get("EMBER_EVAL_SETUP"))
     name = route(argv)
     state = load_state()

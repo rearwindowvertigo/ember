@@ -742,6 +742,16 @@ KEYS: dict[str, Key] = _keys()
 PATH_LISTS = ("sandbox.read", "sandbox.hidden_notices")
 """Path-list keys whose command-line value may also be a JSON string list."""
 
+OWNER_KEYS = (
+    "worker.network",
+    "worktree.prepare",
+    *(f"sandbox.{engine}" for engine in SANDBOXED),
+    *PATH_LISTS,
+    "terminal",
+)
+"""Keys `emb choices` changes only at a terminal: the limits on what workers
+reach, and the command lines Ember runs."""
+
 
 def _get_key(name: str, layer: str) -> Key:
     key = KEYS.get(name)
@@ -807,6 +817,23 @@ def parse_value(name: str, text: str) -> object:
     return text
 
 
+def value_text(name: str, value: object) -> str:
+    """Turn a typed value into the command-line text `parse_value` reads.
+
+    Args:
+        name: The key.
+        value: A value that is valid for the key.
+
+    Returns:
+        The text after `=`.
+    """
+    if name in PATH_LISTS or isinstance(value, dict):
+        return json.dumps(value)
+    if isinstance(value, list):
+        return ",".join(_string_list(value))
+    return str(value)
+
+
 def check_id(run_id: object) -> str:
     """Check a claim id.
 
@@ -830,6 +857,24 @@ def _check_values(values: Mapping[str, object], layer: str) -> dict[str, object]
     for name, value in values.items():
         validate_value(name, value, layer)
     return dict(values)
+
+
+def _check_settings(
+    values: Mapping[str, object], env: Mapping[str, str] | None
+) -> dict[str, object]:
+    """Check standing values, including the folders `sandbox.read` refuses."""
+    checked = _check_values(values, SETTING)
+    if "sandbox.read" in checked:
+        from ember import sandbox
+
+        for path in _string_list(checked["sandbox.read"]):
+            try:
+                problem = sandbox.read_path_problem(path, env)
+            except (OSError, ValueError) as error:
+                problem = f"{path!r} cannot be resolved: {error}"
+            if problem:
+                _fail(problem)
+    return checked
 
 
 def _check_expect(expect_generation: object) -> int | None:
@@ -1223,6 +1268,17 @@ def _reply(
     }
 
 
+def _once_reply(state: _State) -> dict[str, Any] | None:
+    """Return the pending one-time choice with its times, or `None`."""
+    if state.once is None or state.once_set_at is None:
+        return None
+    return {
+        "values": state.once,
+        "set_at": state.once_set_at,
+        "expires_at": state.once_set_at + ONCE_TTL,
+    }
+
+
 def _read_state(
     env: Mapping[str, str] | None, run_id: str | None, now: float
 ) -> _State:
@@ -1294,6 +1350,8 @@ def read(
 
     Returns:
         The read reply: answers, claim, generation, errors, source_error, menu.
+        Without `id` it also has `once`, the pending one-time choice as
+        `{"values", "set_at", "expires_at"}` or `None`; `answers` never uses it.
 
     Raises:
         InvalidChoiceError: The id or a request value is not valid.
@@ -1302,7 +1360,10 @@ def read(
     run_id = None if id is None else check_id(id)
     request = _check_values(request or {}, REQUEST)
     state = _read_state(env, run_id, _now(now))
-    return _reply(state, run_id, request, env)
+    reply = _reply(state, run_id, request, env)
+    if run_id is None:
+        reply["once"] = _once_reply(state)
+    return reply
 
 
 def _write(
@@ -1556,8 +1617,92 @@ def _check_shortlisted(
             )
 
 
-def _settings_reply(conn: sqlite3.Connection, generation: int) -> dict[str, Any]:
-    return {"settings": _stored_settings(conn), "generation": generation, "errors": []}
+def _changed(
+    before: Mapping[str, object], after: Mapping[str, object]
+) -> dict[str, dict[str, object]]:
+    """Return the old and new value of each key that differs, `None` when unset."""
+    return {
+        name: {"old": before.get(name), "new": after.get(name)}
+        for name in sorted({*before, *after})
+        if before.get(name) != after.get(name)
+    }
+
+
+def _command(option: str, values: Mapping[str, object]) -> str:
+    """Return the `emb choices` command that saves `values` with `option`."""
+    argv = ["emb", "choices"]
+    for name, value in values.items():
+        argv += [option, f"{name}={value_text(name, value)}"]
+    return shlex.join(argv)
+
+
+def _undo_settings(
+    before: Mapping[str, object],
+    after: Mapping[str, object],
+    names: Iterable[str],
+    env: Mapping[str, str] | None,
+) -> list[str] | None:
+    """Return the commands that restore `names`, or `None` if they are refused."""
+    names = list(names)
+    old = {name: before[name] for name in names if name in before}
+    clear = [part for name in names if name not in before for part in ("--clear", name)]
+    commands: list[str] = []
+    if old:
+        try:
+            _check_shortlisted(_check_settings(old, env), {**after, **old}, after)
+        except InvalidChoiceError:
+            return None
+        commands.append(_command("--set", old))
+    if clear:
+        commands.append(shlex.join(["emb", "choices", *clear]))
+    return commands
+
+
+def _settings_reply(
+    conn: sqlite3.Connection,
+    generation: int,
+    before: Mapping[str, object],
+    env: Mapping[str, str] | None,
+) -> dict[str, Any]:
+    """Build the reply to a write of the standing settings `before`."""
+    after = _stored_settings(conn)
+    changed = _changed(before, after)
+    return {
+        "settings": after,
+        "changed": changed,
+        "undo": _undo_settings(before, after, changed, env),
+        "generation": generation,
+        "errors": [],
+    }
+
+
+def _pending_once(conn: sqlite3.Connection) -> dict[str, object]:
+    """Return the pending one-time choice, empty when none can be read."""
+    row = conn.execute("SELECT value FROM once WHERE id = 1").fetchone()
+    try:
+        value = {} if row is None else json.loads(row[0])
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _undo_once(
+    conn: sqlite3.Connection, before: Mapping[str, object]
+) -> list[str] | None:
+    """Return the command that restores a one-time choice, or `None` if refused."""
+    if not before:
+        return ["emb choices --clear-once"]
+    try:
+        _check_shortlisted(_check_values(before, ONCE), _stored_settings(conn))
+    except InvalidChoiceError:
+        return None
+    return [_command("--once", before)]
+
+
+def _once_change(conn: sqlite3.Connection, before: dict[str, object]) -> dict[str, Any]:
+    """Return `changed` and `undo` for a write of the one-time choice `before`."""
+    changed = _changed(before, _pending_once(conn))
+    return {"changed": changed, "undo": _undo_once(conn, before) if changed else []}
 
 
 def set_settings(
@@ -1579,25 +1724,21 @@ def set_settings(
         now: The time; `None` for the current time.
 
     Returns:
-        `{"settings": {...}, "generation", "errors"}` with every standing
-        setting.
+        `{"settings": {...}, "changed", "undo", "generation", "errors"}` with
+        every standing setting. `changed` maps each changed key to its `old`
+        and `new` value, `None` when unset. `undo` lists the commands that
+        restore the old values; `None` when they are no longer valid.
 
     Raises:
         InvalidChoiceError: A key or value is not valid.
         DatabaseError: The database cannot be written, is busy, has another
             schema, or is at another generation than `expect_generation`.
     """
-    values = _check_values(values, SETTING)
-    if "sandbox.read" in values:
-        from ember import sandbox
-
-        for path in _string_list(values["sandbox.read"]):
-            problem = sandbox.read_path_problem(path, env)
-            if problem:
-                _fail(problem)
+    values = _check_settings(values, env)
+    stored: dict[str, object] = {}
 
     def change(conn: sqlite3.Connection) -> bool:
-        stored = _stored_settings(conn)
+        stored.update(_stored_settings(conn))
         _check_shortlisted(values, {**stored, **values}, stored)
         before = conn.total_changes
         for name, value in values.items():
@@ -1609,7 +1750,10 @@ def set_settings(
             )
         return conn.total_changes != before
 
-    return _write(env, _now(now), expect_generation, change, _settings_reply)
+    def reply(conn: sqlite3.Connection, generation: int) -> dict[str, Any]:
+        return _settings_reply(conn, generation, stored, env)
+
+    return _write(env, _now(now), expect_generation, change, reply)
 
 
 def clear_settings(
@@ -1628,8 +1772,8 @@ def clear_settings(
         now: The time; `None` for the current time.
 
     Returns:
-        `{"settings": {...}, "generation", "errors"}` with every standing
-        setting left.
+        `{"settings": {...}, "changed", "undo", "generation", "errors"}` with
+        every standing setting left, as `set_settings` describes.
 
     Raises:
         InvalidChoiceError: A key is unknown.
@@ -1639,8 +1783,10 @@ def clear_settings(
     names = list(keys)
     for name in names:
         _get_key(name, SETTING)
+    stored: dict[str, object] = {}
 
     def change(conn: sqlite3.Connection) -> bool:
+        stored.update(_stored_settings(conn))
         return (
             conn.executemany(
                 "DELETE FROM settings WHERE key = ?", [(n,) for n in names]
@@ -1648,7 +1794,10 @@ def clear_settings(
             > 0
         )
 
-    return _write(env, _now(now), expect_generation, change, _settings_reply)
+    def reply(conn: sqlite3.Connection, generation: int) -> dict[str, Any]:
+        return _settings_reply(conn, generation, stored, env)
+
+    return _write(env, _now(now), expect_generation, change, reply)
 
 
 def set_once(
@@ -1669,7 +1818,8 @@ def set_once(
         now: The time; `None` for the current time.
 
     Returns:
-        `{"once": {...}, "generation", "errors"}`.
+        `{"once": {...}, "changed", "undo", "generation", "errors"}`, with
+        `changed` and `undo` as `set_settings` describes.
 
     Raises:
         InvalidChoiceError: No values, or a key or value is not valid.
@@ -1680,8 +1830,10 @@ def set_once(
     if not values:
         raise InvalidChoiceError("a one-time choice needs at least one value")
     at = _now(now)
+    pending: dict[str, object] = {}
 
     def change(conn: sqlite3.Connection) -> bool:
+        pending.update(_pending_once(conn))
         _check_shortlisted(values, _stored_settings(conn))
         conn.execute(
             "INSERT OR REPLACE INTO once (id, value, set_at) VALUES (1, ?, ?)",
@@ -1690,7 +1842,12 @@ def set_once(
         return True
 
     def reply(conn: sqlite3.Connection, generation: int) -> dict[str, Any]:
-        return {"once": values, "generation": generation, "errors": []}
+        return {
+            "once": values,
+            **_once_change(conn, pending),
+            "generation": generation,
+            "errors": [],
+        }
 
     return _write(env, at, expect_generation, change, reply)
 
@@ -1709,18 +1866,26 @@ def clear_once(
         now: The time; `None` for the current time.
 
     Returns:
-        `{"cleared": "one-time", "generation", "errors"}`.
+        `{"cleared": "one-time", "changed", "undo", "generation", "errors"}`,
+        with `changed` and `undo` as `set_settings` describes.
 
     Raises:
         DatabaseError: The database cannot be written, is busy, has another
             schema, or is at another generation than `expect_generation`.
     """
+    pending: dict[str, object] = {}
 
     def change(conn: sqlite3.Connection) -> bool:
+        pending.update(_pending_once(conn))
         return conn.execute("DELETE FROM once WHERE id = 1").rowcount > 0
 
     def reply(conn: sqlite3.Connection, generation: int) -> dict[str, Any]:
-        return {"cleared": "one-time", "generation": generation, "errors": []}
+        return {
+            "cleared": "one-time",
+            **_once_change(conn, pending),
+            "generation": generation,
+            "errors": [],
+        }
 
     return _write(env, _now(now), expect_generation, change, reply)
 
@@ -1790,17 +1955,10 @@ def snapshot(
                         )
                     ]
     reply = _reply(state, None, {}, env)
-    once = None
-    if state.once is not None and state.once_set_at is not None:
-        once = {
-            "values": state.once,
-            "set_at": state.once_set_at,
-            "expires_at": state.once_set_at + ONCE_TTL,
-        }
     return {
         "generation": state.generation,
         "settings": state.settings,
-        "once": once,
+        "once": _once_reply(state),
         "claims": claims,
         "answers": reply["answers"],
         "menu": reply["menu"],
